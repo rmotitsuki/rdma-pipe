@@ -157,6 +157,7 @@ struct sr_tx {
   uint64_t rq_cap, rq_head, rq_tail;
   uint64_t holdoff_ns;  /* RTT + status interval */
   uint64_t rto_ns;      /* timeout for blocks the receiver has not reported */
+  uint64_t last_status_ns; /* when the latest status arrived */
   /* stats */
   uint64_t tx_new, tx_retx, nack_retx, rto_retx, statuses;
   uint64_t retx_hist[4]; /* blocks acked after 1, 2, 3, 4+ transmissions */
@@ -228,6 +229,7 @@ static inline void sr_tx_on_status(struct sr_tx *tx, const struct sr_status *st,
   if (st->magic != SR_STATUS_MAGIC || st->seq <= tx->last_seq) return;
   tx->last_seq = st->seq;
   tx->statuses++;
+  tx->last_status_ns = now;
   if (st->base > tx->base) {
     sr_tx_count_acked(tx, tx->base, st->base);
     tx->base = st->base;
@@ -251,13 +253,18 @@ static inline void sr_tx_on_status(struct sr_tx *tx, const struct sr_status *st,
 }
 
 /* Retransmission timeout for blocks the receiver has not reported on yet
- * (at or above its highest). Blocks were first sent in order, so the scan
- * stops at the first one that is still young and was sent only once. */
+ * (at or above its highest). A block counts as lost only if it is older than
+ * the timeout AND a status arrived at least one hold-off after it was sent:
+ * that status was generated after the block should have landed, so its
+ * highest would have covered it. Without fresh statuses nothing is
+ * retransmitted by timeout (a late status is not a loss). Blocks were first
+ * sent in order, so the scan stops at the first young one sent only once. */
 static inline void sr_tx_rto_scan(struct sr_tx *tx, uint64_t now) {
   uint64_t from = tx->highest > tx->base ? tx->highest : tx->base;
   for (uint64_t b = from; b < tx->next; b++) {
     uint64_t s = b % tx->nslots;
-    if (now - tx->last_send[s] >= tx->rto_ns) {
+    uint64_t sent = tx->last_send[s];
+    if (now - sent >= tx->rto_ns && tx->last_status_ns >= sent + tx->holdoff_ns) {
       if (!tx->queued[s]) { sr_tx_queue(tx, b); tx->rto_retx++; }
     } else if (tx->tx_count[s] <= 1) {
       break;

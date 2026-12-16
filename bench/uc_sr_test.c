@@ -140,6 +140,9 @@ int main(int argc, char **argv) {
   r = run(60, 146, 16384, 4, 5e-2, 64, 10, 5, 1); fail |= !r.ok;
   /* small window: correctness when the window limits */
   r = run(60, 146, 16384, 0.5, 1e-2, 1, 2, 5, 1); fail |= !r.ok;
+  /* lab-like: LAN RTT, window much longer than the status interval, slow statuses */
+  r = run(90, 0.11, 16384, 200, 0, 1, 10, 20, 1);    fail |= !r.ok || r.retx != 0;
+  r = run(90, 0.11, 16384, 200, 1e-3, 1, 10, 20, 1); fail |= !r.ok;
   /* heavy loss, tiny window, LAN RTT */
   r = run(100, 0.1, 16384, 2, 0.2, 4, 1, 1, 1);  fail |= !r.ok;
   printf(fail ? "FAILED\n" : "all scenarios delivered every block exactly once\n");

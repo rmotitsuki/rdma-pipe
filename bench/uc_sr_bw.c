@@ -38,7 +38,7 @@
 #define SIG_EVERY 16             /* signal one send in SIG_EVERY */
 #define POST_BATCH 32
 #define SQ_DEPTH 2048
-#define RQ_DEPTH 8192
+#define RQ_DEPTH_MAX 32768   /* receive WRs on the data QP, capped by the device */
 #define CTRL_SEND_BUFS 8
 #define CTRL_RECV_BUFS 64
 
@@ -188,6 +188,7 @@ struct conn {
   size_t ctrl_buf;              /* size of one control buffer */
   int gid_index, port;
   enum ibv_mtu mtu;
+  int rq_depth;                 /* receive WRs on the UC QP (receiver) */
   union ibv_gid gid;
   int sock;
 };
@@ -227,13 +228,16 @@ static void setup(struct conn *c, struct opts *o, const struct params *p, int re
   c->ctrl_mr = ibv_reg_mr(c->pd, c->ctrl, c->ctrl_buf * nbufs, IBV_ACCESS_LOCAL_WRITE);
   if (!c->ctrl_mr) die("ibv_reg_mr ctrl");
 
-  c->dcq = ibv_create_cq(c->ctx, receiver ? RQ_DEPTH : SQ_DEPTH, NULL, NULL, 0);
+  struct ibv_device_attr da;
+  if (ibv_query_device(c->ctx, &da)) die("ibv_query_device");
+  c->rq_depth = da.max_qp_wr < RQ_DEPTH_MAX ? da.max_qp_wr : RQ_DEPTH_MAX;
+  c->dcq = ibv_create_cq(c->ctx, receiver ? c->rq_depth : SQ_DEPTH, NULL, NULL, 0);
   c->ccq = ibv_create_cq(c->ctx, 256, NULL, NULL, 0);
   if (!c->dcq || !c->ccq) die("ibv_create_cq");
 
   struct ibv_qp_init_attr ua = {
     .send_cq = c->dcq, .recv_cq = c->dcq, .qp_type = IBV_QPT_UC,
-    .cap = { .max_send_wr = receiver ? 1 : SQ_DEPTH, .max_recv_wr = receiver ? RQ_DEPTH : 1,
+    .cap = { .max_send_wr = receiver ? 1 : SQ_DEPTH, .max_recv_wr = receiver ? (uint32_t)c->rq_depth : 1,
              .max_send_sge = 1, .max_recv_sge = 1 },
   };
   c->uc = ibv_create_qp(c->pd, &ua);
@@ -361,7 +365,7 @@ static int run_receiver(struct opts *o, int sock) {
   struct conn c = { .sock = sock };
   setup(&c, o, &p, 1);
   struct qp_info remote;
-  post_recvs(&c, RQ_DEPTH);
+  post_recvs(&c, c.rq_depth);
   connect_qps(&c, &p, &remote);
 
   struct sr_rx rx;
@@ -370,8 +374,10 @@ static int run_receiver(struct opts *o, int sock) {
   uint64_t t0 = now_ns(), next_status = t0 + interval, last_gap = 0, next_report = t0 + 1000000000ull;
   uint64_t bad_data = 0, last_report = t0;
   struct sr_rx last = rx;   /* counters at the previous report */
-  FILE *log = open_log(o, "t_s,goodput_gbps,blocks_received,blocks_missing,loss_seen_pct,duplicates,holes_span,base");
+  FILE *log = open_log(o, "t_s,goodput_gbps,blocks_received,blocks_missing,loss_seen_pct,duplicates,holes_span,base,statuses,rq_min,max_loop_ms");
   int ctrl_inflight = 0, ctrl_next = 0, consumed = 0;
+  int rq_min = c.rq_depth;          /* fewest receive WRs left in the last second */
+  uint64_t statuses = 0, last_statuses = 0, max_gap_ns = 0, last_loop = t0;
   struct ibv_wc wc[64];
 
   if (o->verbose)
@@ -397,7 +403,8 @@ static int run_receiver(struct opts *o, int sock) {
       sr_rx_on_block(&rx, b);
     }
     consumed += n;
-    if (consumed >= 256) { post_recvs(&c, consumed); consumed = 0; }
+    if (c.rq_depth - consumed < rq_min) rq_min = c.rq_depth - consumed;
+    if (consumed >= 64) { post_recvs(&c, consumed); consumed = 0; }
 
     /* control send completions */
     struct ibv_wc cw[8];
@@ -411,6 +418,8 @@ static int run_receiver(struct opts *o, int sock) {
     }
 
     uint64_t now = now_ns();
+    if (now - last_loop > max_gap_ns) max_gap_ns = now - last_loop;   /* longest loop pass */
+    last_loop = now;
     int finished = rx.base >= p.nblocks;
     int gap = rx.new_gap && now - last_gap >= gap_min;
     if ((now >= next_status || gap || (finished && !done_sent)) && ctrl_inflight < CTRL_SEND_BUFS) {
@@ -422,6 +431,7 @@ static int run_receiver(struct opts *o, int sock) {
                                 .send_flags = IBV_SEND_SIGNALED }, *bad;
       { int prc = ibv_post_send(c.rc, &wr, &bad); if (prc) die_rc("ibv_post_send status", prc); }
       ctrl_inflight++;
+      statuses++;
       ctrl_next = (ctrl_next + 1) % CTRL_SEND_BUFS;
       if (gap) last_gap = now;
       if (now >= next_status) next_status = now + interval;
@@ -436,13 +446,19 @@ static int run_receiver(struct opts *o, int sock) {
       /* losses seen: blocks found missing / blocks that should have arrived */
       double loss = got + miss ? 100.0 * miss / (got + miss) : 0;
       if (o->verbose)
-        printf("rx %6.1f s: %7.2f Gb/s, %.2f GiB unique, missing %lu blocks (%.3f%%), holes span %lu, dups %lu\n",
+        printf("rx %6.1f s: %7.2f Gb/s, %.2f GiB unique, missing %lu blocks (%.3f%%), holes span %lu, dups %lu; "
+               "statuses %lu, fewest receive WRs %d of %d, longest loop pass %.2f ms\n",
                (now - t0) / 1e9, gbps, rx.received * (double)p.block / 1073741824.0, (unsigned long)miss,
-               loss, (unsigned long)(rx.highest - rx.base), (unsigned long)(rx.dups - last.dups));
+               loss, (unsigned long)(rx.highest - rx.base), (unsigned long)(rx.dups - last.dups),
+               (unsigned long)(statuses - last_statuses), rq_min, c.rq_depth, max_gap_ns / 1e6);
       if (log)
-        fprintf(log, "%.3f,%.3f,%lu,%lu,%.4f,%lu,%lu,%lu\n", (now - t0) / 1e9, gbps, (unsigned long)got,
+        fprintf(log, "%.3f,%.3f,%lu,%lu,%.4f,%lu,%lu,%lu,%lu,%d,%.3f\n", (now - t0) / 1e9, gbps, (unsigned long)got,
                 (unsigned long)miss, loss, (unsigned long)(rx.dups - last.dups),
-                (unsigned long)(rx.highest - rx.base), (unsigned long)rx.base);
+                (unsigned long)(rx.highest - rx.base), (unsigned long)rx.base,
+                (unsigned long)(statuses - last_statuses), rq_min, max_gap_ns / 1e6);
+      last_statuses = statuses;
+      rq_min = c.rq_depth;
+      max_gap_ns = 0;
       last = rx;
       last_report = now;
       next_report = now + 1000000000ull;
@@ -521,7 +537,7 @@ static int run_sender(struct opts *o, int sock) {
   uint64_t last_report = t0, last_sim = 0;
   struct sr_tx last = tx;   /* counters at the previous report (arrays not used) */
   FILE *log = open_log(o, "t_s,goodput_gbps,offered_gbps,new_blocks,retx_blocks,nack_lost,"
-                          "timeout_lost,simulated_drops,loss_pct,in_flight");
+                          "timeout_lost,simulated_drops,loss_pct,in_flight,statuses");
 
   while (tx.base < p.nblocks) {
     /* statuses */
@@ -591,15 +607,16 @@ static int run_sender(struct opts *o, int sock) {
       double lossp = sent ? 100.0 * lost / sent : 0;
       if (o->verbose)
         printf("tx %6.1f s: goodput %7.2f Gb/s, offered %7.2f Gb/s, lost %lu blocks (%.3f%%; nack %lu, rto %lu, "
-               "simulated %lu), in flight %lu\n",
+               "simulated %lu), in flight %lu, statuses %lu\n",
                (now - t0) / 1e9, good, offered, (unsigned long)lost, lossp,
                (unsigned long)(tx.nack_retx - last.nack_retx), (unsigned long)(tx.rto_retx - last.rto_retx),
-               (unsigned long)sim, (unsigned long)(tx.next - tx.base));
+               (unsigned long)sim, (unsigned long)(tx.next - tx.base), (unsigned long)(tx.statuses - last.statuses));
       if (log)
-        fprintf(log, "%.3f,%.3f,%.3f,%lu,%lu,%lu,%lu,%lu,%.4f,%lu\n", (now - t0) / 1e9, good, offered,
+        fprintf(log, "%.3f,%.3f,%.3f,%lu,%lu,%lu,%lu,%lu,%.4f,%lu,%lu\n", (now - t0) / 1e9, good, offered,
                 (unsigned long)(tx.tx_new - last.tx_new), (unsigned long)(tx.tx_retx - last.tx_retx),
                 (unsigned long)(tx.nack_retx - last.nack_retx), (unsigned long)(tx.rto_retx - last.rto_retx),
-                (unsigned long)sim, lossp, (unsigned long)(tx.next - tx.base));
+                (unsigned long)sim, lossp, (unsigned long)(tx.next - tx.base),
+                (unsigned long)(tx.statuses - last.statuses));
       last = tx;
       last_sim = loss.dropped;
       last_report = now;
