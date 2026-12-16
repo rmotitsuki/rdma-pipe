@@ -65,10 +65,37 @@ sudo numactl -N1 -m0 ./bench/uc_sr_bw -v -b 16K -s 50G -r 60 <receiver IPv4>
 | `-l P`, `-B N` | 0, 1 | simulated loss and burst length |
 | `-T 1\|2` | 2 | RoCE version for the automatic GID; `-d DEV -x INDEX` to choose by hand |
 | `-p PORT` | 18600 | TCP setup port |
+| `-L FILE` | none | per-second log as CSV, on either side (below) |
+| `-v` | off | the same per-second figures on the terminal |
 
 Both sides print goodput, duplicates and CPU time (user + system, as % of one
 core). The sender also prints offered rate, retransmissions (by NACK and by
 timeout) and how many transmissions each block needed.
+
+## Per-second loss log (`-L`)
+
+The path's own monitoring samples every 1–3 minutes and the low-priority class
+has no buffer and no ECN, so loss is the only signal and the tool measures it
+itself. Each side writes one line per second:
+
+| Side | Columns |
+|---|---|
+| sender | `t_s, goodput_gbps, offered_gbps, new_blocks, retx_blocks, nack_lost, timeout_lost, simulated_drops, loss_pct, in_flight` |
+| receiver | `t_s, goodput_gbps, blocks_received, blocks_missing, loss_seen_pct, duplicates, holes_span, base` |
+
+- **Sender `loss_pct`:** blocks found lost this second (by NACK or timeout) over
+  blocks sent this second. Detection lags the send by about one RTT, so a burst
+  shows up a fraction of a second late. It counts every loss, retransmissions
+  included. `simulated_drops` says how much of it was `-l`.
+- **Receiver `loss_seen_pct`:** blocks found missing when a later block arrived,
+  over the blocks that should have arrived. It does not see a lost
+  retransmission (it arrives below the receiver's highest block), so in the
+  simulation it catches about 99% of the losses at 1% loss.
+- `goodput_gbps` is acknowledged (sender) or unique received (receiver) data;
+  `offered_gbps` includes retransmissions.
+
+The final lines repeat the totals: retransmissions on the sender, blocks found
+missing on the receiver.
 
 ## Phase 1 test plan
 

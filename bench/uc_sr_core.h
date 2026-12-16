@@ -66,6 +66,7 @@ struct sr_rx {
   uint64_t received;  /* unique blocks */
   uint64_t dups;      /* duplicates (already received) */
   uint64_t stale;     /* immediates outside the window */
+  uint64_t skipped;   /* blocks found missing when a later one arrived (losses seen) */
   uint64_t seq;
   int new_gap;        /* a gap opened since the last status */
 };
@@ -106,7 +107,10 @@ static inline int sr_rx_on_block(struct sr_rx *rx, uint64_t b) {
   }
   sr_set(rx->bits, s);
   rx->received++;
-  if (b > rx->highest) rx->new_gap = 1;   /* skipped at least one block */
+  if (b > rx->highest) {                  /* skipped at least one block */
+    rx->new_gap = 1;
+    rx->skipped += b - rx->highest;
+  }
   if (b + 1 > rx->highest) rx->highest = b + 1;
   while (rx->base < rx->highest && sr_bit(rx->bits, rx->base % rx->nslots)) {
     sr_clr(rx->bits, rx->base % rx->nslots);  /* slot free for base + nslots */

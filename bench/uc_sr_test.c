@@ -16,7 +16,7 @@ struct sv { uint64_t t; struct sr_status *st; };
 
 struct result {
   double goodput_gbps, ideal_gbps, seconds;
-  uint64_t retx, nack, rto, dropped, dups, stale;
+  uint64_t retx, nack, rto, dropped, dups, stale, skipped;
   int ok;
 };
 
@@ -105,15 +105,15 @@ static struct result run(double gbps, double rtt_ms, uint32_t block, double wind
   res.goodput_gbps = nblocks * (double)block * 8 / t;
   res.ideal_gbps = nblocks * (double)block * 8 / (nblocks * dt + d);
   res.retx = tx.tx_retx; res.nack = tx.nack_retx; res.rto = tx.rto_retx;
-  res.dropped = l.dropped; res.dups = rx.dups; res.stale = rx.stale;
-  res.ok = rx.base == nblocks && rx.received == nblocks && tx.base == nblocks;
+  res.dropped = l.dropped; res.dups = rx.dups; res.stale = rx.stale; res.skipped = rx.skipped;
+  res.ok = rx.base == nblocks && rx.received == nblocks && tx.base == nblocks && rx.skipped <= l.dropped;
   if (verbose)
     printf("%5.1f Gb/s %4.0f ms blk %3u KiB win %.1fxBDP (%lu slots) loss %.0e burst %2u %5.1f GiB: "
-           "goodput %5.2f Gb/s (%5.1f%% of ideal %.2f) retx %lu (nack %lu rto %lu) drops %lu dups %lu %s\n",
+           "goodput %5.2f Gb/s (%5.1f%% of ideal %.2f) retx %lu (nack %lu rto %lu) drops %lu seen %lu dups %lu %s\n",
            gbps, rtt_ms, block / 1024, window_bdp, (unsigned long)nslots, loss, burst, gib,
            res.goodput_gbps, 100 * res.goodput_gbps / res.ideal_gbps, res.ideal_gbps,
            (unsigned long)res.retx, (unsigned long)res.nack, (unsigned long)res.rto,
-           (unsigned long)res.dropped, (unsigned long)res.dups, res.ok ? "OK" : "FAIL");
+           (unsigned long)res.dropped, (unsigned long)res.skipped, (unsigned long)res.dups, res.ok ? "OK" : "FAIL");
   for (uint64_t i = 0; i < scap; i++) free(sq[i].st);
   sr_rx_free(&rx); sr_tx_free(&tx); free(q); free(sq);
   return res;

@@ -62,7 +62,7 @@ struct qp_info {
 };
 
 struct opts {
-  const char *server, *dev;
+  const char *server, *dev, *log_path;
   int ib_port, gid_index, roce_version, tcp_port, verbose, verify;
   uint64_t block, window, total;
   double loss, rate_gbps, rtt_ms, status_ms;
@@ -311,6 +311,14 @@ static void print_cpu(const char *who, double secs) {
          secs > 0 ? 100 * (u + s) / secs : 0);
 }
 
+static FILE *open_log(const struct opts *o, const char *header) {
+  if (!o->log_path) return NULL;
+  FILE *f = fopen(o->log_path, "w");
+  if (!f) die(o->log_path);
+  fprintf(f, "%s\n", header);
+  return f;
+}
+
 /* ------------------------------------------------------------------ */
 /* Receiver                                                            */
 /* ------------------------------------------------------------------ */
@@ -343,7 +351,9 @@ static int run_receiver(struct opts *o, int sock) {
   if (sr_rx_init(&rx, p.nblocks, p.nslots)) die("receiver state");
   uint64_t interval = p.status_us * 1000, gap_min = 1000000;
   uint64_t t0 = now_ns(), next_status = t0 + interval, last_gap = 0, next_report = t0 + 1000000000ull;
-  uint64_t last_bytes = 0, bad_data = 0;
+  uint64_t bad_data = 0, last_report = t0;
+  struct sr_rx last = rx;   /* counters at the previous report */
+  FILE *log = open_log(o, "t_s,goodput_gbps,blocks_received,blocks_missing,loss_seen_pct,duplicates,holes_span,base");
   int ctrl_inflight = 0, ctrl_next = 0, consumed = 0;
   struct ibv_wc wc[64];
 
@@ -402,12 +412,22 @@ static int run_receiver(struct opts *o, int sock) {
     }
     if (done_sent && ctrl_inflight == 0) break;
 
-    if (o->verbose && now >= next_report) {
-      uint64_t bytes = rx.received * (uint64_t)p.block;
-      printf("rx %6.1f s: %7.2f Gb/s, %.2f GiB unique, holes span %lu blocks, dups %lu\n",
-             (now - t0) / 1e9, (bytes - last_bytes) * 8 / ((now - next_report + 1000000000ull) / 1e9) / 1e9,
-             bytes / 1073741824.0, (unsigned long)(rx.highest - rx.base), (unsigned long)rx.dups);
-      last_bytes = bytes;
+    if ((o->verbose || log) && now >= next_report) {
+      double dt = (now - last_report) / 1e9;
+      uint64_t got = rx.received - last.received, miss = rx.skipped - last.skipped;
+      double gbps = got * (double)p.block * 8 / dt / 1e9;
+      /* losses seen: blocks found missing / blocks that should have arrived */
+      double loss = got + miss ? 100.0 * miss / (got + miss) : 0;
+      if (o->verbose)
+        printf("rx %6.1f s: %7.2f Gb/s, %.2f GiB unique, missing %lu blocks (%.3f%%), holes span %lu, dups %lu\n",
+               (now - t0) / 1e9, gbps, rx.received * (double)p.block / 1073741824.0, (unsigned long)miss,
+               loss, (unsigned long)(rx.highest - rx.base), (unsigned long)(rx.dups - last.dups));
+      if (log)
+        fprintf(log, "%.3f,%.3f,%lu,%lu,%.4f,%lu,%lu,%lu\n", (now - t0) / 1e9, gbps, (unsigned long)got,
+                (unsigned long)miss, loss, (unsigned long)(rx.dups - last.dups),
+                (unsigned long)(rx.highest - rx.base), (unsigned long)rx.base);
+      last = rx;
+      last_report = now;
       next_report = now + 1000000000ull;
     }
   }
@@ -416,7 +436,10 @@ static int run_receiver(struct opts *o, int sock) {
   printf("receiver: %.2f GiB in %.3f s = %.2f Gb/s goodput; duplicates %lu, stale %lu, bad data %lu\n",
          bytes / 1073741824.0, secs, bytes * 8 / secs / 1e9, (unsigned long)rx.dups,
          (unsigned long)rx.stale, (unsigned long)bad_data);
+  printf("receiver: %lu blocks found missing in all (%.3f%% of blocks)\n", (unsigned long)rx.skipped,
+         100.0 * rx.skipped / (rx.received + rx.skipped));
   print_cpu("receiver", secs);
+  if (log) fclose(log);
   return 0;
 }
 
@@ -478,7 +501,10 @@ static int run_sender(struct opts *o, int sock) {
   uint64_t posted = 0, completed = 0, wire_bytes = 0;
   double bytes_per_ns = o->rate_gbps > 0 ? o->rate_gbps / 8 : 0;
   uint64_t t0 = now_ns(), next_rto = t0 + interval, next_report = t0 + 1000000000ull;
-  uint64_t last_acked = 0;
+  uint64_t last_report = t0, last_sim = 0;
+  struct sr_tx last = tx;   /* counters at the previous report (arrays not used) */
+  FILE *log = open_log(o, "t_s,goodput_gbps,offered_gbps,new_blocks,retx_blocks,nack_lost,"
+                          "timeout_lost,simulated_drops,loss_pct,in_flight");
 
   while (tx.base < p.nblocks) {
     /* statuses */
@@ -536,13 +562,30 @@ static int run_sender(struct opts *o, int sock) {
       posted += k;
     }
 
-    if (o->verbose && now >= next_report) {
-      double dt = (now - next_report + 1000000000ull) / 1e9;
-      printf("tx %6.1f s: goodput %7.2f Gb/s, acked %.2f GiB, in flight %lu blocks, retx %lu (nack %lu, rto %lu)\n",
-             (now - t0) / 1e9, (tx.base - last_acked) * (double)o->block * 8 / dt / 1e9,
-             tx.base * (double)o->block / 1073741824.0, (unsigned long)(tx.next - tx.base),
-             (unsigned long)tx.tx_retx, (unsigned long)tx.nack_retx, (unsigned long)tx.rto_retx);
-      last_acked = tx.base;
+    if ((o->verbose || log) && now >= next_report) {
+      double dt = (now - last_report) / 1e9;
+      uint64_t sent = (tx.tx_new + tx.tx_retx) - (last.tx_new + last.tx_retx);
+      uint64_t lost = (tx.nack_retx + tx.rto_retx) - (last.nack_retx + last.rto_retx);
+      uint64_t sim = loss.dropped - last_sim;
+      double good = (tx.base - last.base) * (double)o->block * 8 / dt / 1e9;
+      double offered = sent * (double)o->block * 8 / dt / 1e9;
+      /* losses detected this second (NACK or timeout) over blocks sent this second;
+       * detection lags the send by about one RTT */
+      double lossp = sent ? 100.0 * lost / sent : 0;
+      if (o->verbose)
+        printf("tx %6.1f s: goodput %7.2f Gb/s, offered %7.2f Gb/s, lost %lu blocks (%.3f%%; nack %lu, rto %lu, "
+               "simulated %lu), in flight %lu\n",
+               (now - t0) / 1e9, good, offered, (unsigned long)lost, lossp,
+               (unsigned long)(tx.nack_retx - last.nack_retx), (unsigned long)(tx.rto_retx - last.rto_retx),
+               (unsigned long)sim, (unsigned long)(tx.next - tx.base));
+      if (log)
+        fprintf(log, "%.3f,%.3f,%.3f,%lu,%lu,%lu,%lu,%lu,%.4f,%lu\n", (now - t0) / 1e9, good, offered,
+                (unsigned long)(tx.tx_new - last.tx_new), (unsigned long)(tx.tx_retx - last.tx_retx),
+                (unsigned long)(tx.nack_retx - last.nack_retx), (unsigned long)(tx.rto_retx - last.rto_retx),
+                (unsigned long)sim, lossp, (unsigned long)(tx.next - tx.base));
+      last = tx;
+      last_sim = loss.dropped;
+      last_report = now;
       next_report = now + 1000000000ull;
     }
   }
@@ -557,6 +600,7 @@ static int run_sender(struct opts *o, int sock) {
          (unsigned long)tx.retx_hist[0], (unsigned long)tx.retx_hist[1], (unsigned long)tx.retx_hist[2],
          (unsigned long)tx.retx_hist[3], (unsigned long)tx.statuses);
   print_cpu("sender", secs);
+  if (log) fclose(log);
   return 0;
 }
 
@@ -582,7 +626,8 @@ static void usage(void) {
     "  -B N       simulated loss burst length in blocks (1)\n"
     "  -S SEED    loss random seed\n"
     "  -n         do not verify block numbers in the data\n"
-    "  -v         progress every second\n");
+    "  -v         progress every second\n"
+    "  -L FILE    per-second log as CSV (both sides): rates, losses seen, retransmissions\n");
   exit(2);
 }
 
@@ -590,7 +635,7 @@ int main(int argc, char **argv) {
   struct opts o = { .ib_port = 1, .gid_index = -1, .roce_version = 2, .tcp_port = 18600, .verify = 1,
                     .block = 16384, .total = 10ull << 30, .status_ms = 5, .burst = 1 };
   int ch;
-  while ((ch = getopt(argc, argv, "p:d:i:x:T:b:w:s:r:R:I:l:B:S:nvh")) != -1) {
+  while ((ch = getopt(argc, argv, "p:d:i:x:T:b:w:s:r:R:I:l:B:S:L:nvh")) != -1) {
     switch (ch) {
       case 'p': o.tcp_port = atoi(optarg); break;
       case 'd': o.dev = optarg; break;
@@ -608,6 +653,7 @@ int main(int argc, char **argv) {
       case 'S': o.seed = strtoull(optarg, NULL, 0); break;
       case 'n': o.verify = 0; break;
       case 'v': o.verbose = 1; break;
+      case 'L': o.log_path = optarg; break;
       default: usage();
     }
   }
