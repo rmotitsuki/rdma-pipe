@@ -1,3 +1,5 @@
 rdrecv
 rdsend
 *.o
+bench/uc_sr_bw
+bench/uc_sr_test
