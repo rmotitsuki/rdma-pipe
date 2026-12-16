@@ -11,7 +11,7 @@
 #include <stdint.h>
 #include "uc_sr_core.h"
 
-struct ev { uint64_t t, b; };
+struct ev { uint64_t t, b, txseq; };
 struct sv { uint64_t t; struct sr_status *st; };
 
 struct result {
@@ -19,6 +19,11 @@ struct result {
   uint64_t retx, nack, rto, dropped, dups, stale, skipped;
   int ok;
 };
+
+/* Control channel impairments: statuses lost with probability ctrl_loss;
+ * every stall_every_ms the channel stops for stall_ms and then delivers the
+ * backlog late (what a retransmitting RC control QP did in the lab). */
+static double ctrl_loss, stall_ms, stall_every_ms;
 
 static struct result run(double gbps, double rtt_ms, uint32_t block, double window_bdp,
                          double loss, uint32_t burst, double gib, double status_ms, int verbose) {
@@ -37,14 +42,17 @@ static struct result run(double gbps, double rtt_ms, uint32_t block, double wind
   struct sr_loss l;
   sr_rx_init(&rx, nblocks, nslots);
   uint64_t rtt_ns = (uint64_t)(rtt_ms * 1e6);
-  sr_tx_init(&tx, nblocks, nslots, rtt_ns + rtt_ns / 20 + 1000000, 2 * rtt_ns + 4 * interval);
+  sr_tx_init(&tx, nblocks, nslots, 2 * rtt_ns + 4 * interval);
   sr_loss_init(&l, loss, burst, 12345);
+  struct sr_loss cl;
+  sr_loss_init(&cl, ctrl_loss, 1, 777);
+  uint64_t stall = (uint64_t)(stall_ms * 1e6), stall_every = (uint64_t)(stall_every_ms * 1e6);
 
   uint64_t qcap = 4 * nslots + 1024;
   struct ev *q = malloc(qcap * sizeof(*q));
   uint64_t qh = 0, qt = 0;
   /* statuses in flight: at most one per ms plus one per interval over an RTT */
-  uint64_t scap = (uint64_t)(rtt_ms + 16) * 2 + 64;
+  uint64_t scap = (uint64_t)(rtt_ms + 16 + stall_ms) * 2 + 64;
   struct sv *sq = malloc(scap * sizeof(*sq));
   size_t smax = sr_status_max(nslots);
   for (uint64_t i = 0; i < scap; i++) sq[i].st = malloc(smax);
@@ -56,7 +64,7 @@ static struct result run(double gbps, double rtt_ms, uint32_t block, double wind
   while (rx.base < nblocks && t < limit) {
     /* 1. data arrivals */
     while (qh != qt && q[qh].t <= t) {
-      sr_rx_on_block(&rx, q[qh].b);
+      sr_rx_on_block(&rx, q[qh].b, q[qh].txseq);
       qh = (qh + 1) % qcap;
     }
     /* 2. receiver status */
@@ -64,8 +72,13 @@ static struct result run(double gbps, double rtt_ms, uint32_t block, double wind
     if (t >= next_status || gap) {
       if ((st_ + 1) % scap == sh) { fprintf(stderr, "status ring full\n"); exit(2); }
       sr_rx_status(&rx, sq[st_].st);
-      sq[st_].t = t + d;
-      st_ = (st_ + 1) % scap;
+      uint64_t at = t + d;
+      if (stall_every) {                       /* held until the stall ends */
+        uint64_t phase = at % stall_every;
+        if (phase < stall) at += stall - phase;
+      }
+      sq[st_].t = at;
+      if (!sr_loss_drop(&cl)) st_ = (st_ + 1) % scap;
       if (gap) last_gap_status = t;
       if (t >= next_status) next_status = t + interval;
     }
@@ -80,9 +93,9 @@ static struct result run(double gbps, double rtt_ms, uint32_t block, double wind
     if (t >= wire_free) {
       uint64_t b = sr_tx_pick(&tx);
       if (b != UINT64_MAX) {
-        sr_tx_sent(&tx, b, t);
+        uint64_t txseq = sr_tx_sent(&tx, b, t);
         if (!sr_loss_drop(&l)) {
-          q[qt].t = t + d; q[qt].b = b;
+          q[qt].t = t + d; q[qt].b = b; q[qt].txseq = txseq;
           qt = (qt + 1) % qcap;
         }
         wire_free = t + dt;
@@ -106,7 +119,7 @@ static struct result run(double gbps, double rtt_ms, uint32_t block, double wind
   res.ideal_gbps = nblocks * (double)block * 8 / (nblocks * dt + d);
   res.retx = tx.tx_retx; res.nack = tx.nack_retx; res.rto = tx.rto_retx;
   res.dropped = l.dropped; res.dups = rx.dups; res.stale = rx.stale; res.skipped = rx.skipped;
-  res.ok = rx.base == nblocks && rx.received == nblocks && tx.base == nblocks && rx.skipped <= l.dropped;
+  res.ok = rx.base == nblocks && rx.dups == 0 && rx.received == nblocks && tx.base == nblocks && rx.skipped <= l.dropped;
   if (verbose)
     printf("%5.1f Gb/s %4.0f ms blk %3u KiB win %.1fxBDP (%lu slots) loss %.0e burst %2u %5.1f GiB: "
            "goodput %5.2f Gb/s (%5.1f%% of ideal %.2f) retx %lu (nack %lu rto %lu) drops %lu seen %lu dups %lu %s\n",
@@ -145,6 +158,13 @@ int main(int argc, char **argv) {
   r = run(90, 0.11, 16384, 200, 1e-3, 1, 10, 20, 1); fail |= !r.ok;
   /* heavy loss, tiny window, LAN RTT */
   r = run(100, 0.1, 16384, 2, 0.2, 4, 1, 1, 1);  fail |= !r.ok;
+  /* lab run 3: data loss and a bad control channel (half the statuses lost,
+   * the rest stalled 70 ms out of every 100 ms and delivered late) */
+  ctrl_loss = 0.5; stall_ms = 70; stall_every_ms = 100;
+  printf("control channel: 50%% of statuses lost, stalls of 70 ms every 100 ms\n");
+  r = run(90, 0.11, 16384, 200, 1e-2, 8, 10, 5, 1);  fail |= !r.ok || r.dups != 0;
+  r = run(60, 146, 16384, 3, 1e-2, 1, 10, 5, 1);     fail |= !r.ok || r.dups != 0;
+  ctrl_loss = 0; stall_ms = 0; stall_every_ms = 0;
   printf(fail ? "FAILED\n" : "all scenarios delivered every block exactly once\n");
   return fail;
 }

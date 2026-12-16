@@ -2,11 +2,17 @@
  * uc_sr_bw - selective-repeat over UC benchmark (phase 1 of the UC-SR plan).
  *
  * Data: one UC queue pair, RDMA WRITE with immediate, one block per message.
- * The immediate carries the block number. A block that loses any packet is
- * dropped whole by the receiving NIC and simply produces no completion.
- * Control: one RC queue pair; the receiver sends a status (base, highest and a
- * bitmap of the blocks received in between) every interval and whenever a new
- * gap appears; the sender retransmits only the missing blocks. See
+ * The immediate carries the block number; the first 16 bytes of each block
+ * carry the block number and the transmission number. A block that loses any
+ * packet is dropped whole by the receiving NIC and simply produces no
+ * completion.
+ * Control: a second UC queue pair, SEND. The receiver sends a status (base,
+ * highest, highest transmission number, and a bitmap of the blocks received
+ * in between) every interval and whenever a new gap appears; the sender
+ * retransmits only the missing blocks. Statuses are cumulative, so a lost one
+ * is simply replaced by the next: no retransmission, no stall (an RC control
+ * channel stalled for its retransmission timeout whenever the loss hit it).
+ * The end of the transfer is confirmed over the TCP connection. See
  * uc_sr_core.h for the state machine.
  *
  *   server (receiver):  uc_sr_bw [options]
@@ -22,6 +28,7 @@
 #include <infiniband/verbs.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,7 +61,7 @@ struct params {
 };
 
 struct qp_info {
-  uint32_t uc_qpn, rc_qpn, uc_psn, rc_psn;
+  uint32_t uc_qpn, ctl_qpn, uc_psn, ctl_psn;
   uint8_t gid[16];
   uint64_t addr;
   uint32_t rkey;
@@ -167,12 +174,6 @@ static struct ibv_context *open_device(struct opts *o, uint32_t local_ip, int *g
   exit(1);
 }
 
-static uint8_t qp_timeout_for(double rtt_ms) {
-  uint8_t t = 14;
-  while (t < 30 && 4.096e-3 * (double)(1u << t) < 2 * rtt_ms) t++;
-  return t;
-}
-
 /* ------------------------------------------------------------------ */
 /* Connection                                                          */
 /* ------------------------------------------------------------------ */
@@ -181,7 +182,7 @@ struct conn {
   struct ibv_context *ctx;
   struct ibv_pd *pd;
   struct ibv_cq *dcq, *ccq;     /* data, control */
-  struct ibv_qp *uc, *rc;
+  struct ibv_qp *uc, *ctl;   /* data, control (both UC) */
   struct ibv_mr *data_mr, *ctrl_mr;
   char *data;                   /* nslots * block */
   char *ctrl;                   /* control buffers */
@@ -243,14 +244,14 @@ static void setup(struct conn *c, struct opts *o, const struct params *p, int re
   c->uc = ibv_create_qp(c->pd, &ua);
   if (!c->uc) die("ibv_create_qp UC");
   struct ibv_qp_init_attr ra = {
-    .send_cq = c->ccq, .recv_cq = c->ccq, .qp_type = IBV_QPT_RC,
+    .send_cq = c->ccq, .recv_cq = c->ccq, .qp_type = IBV_QPT_UC,
     .cap = { .max_send_wr = CTRL_SEND_BUFS * 2, .max_recv_wr = CTRL_RECV_BUFS,
              .max_send_sge = 1, .max_recv_sge = 1 },
   };
-  c->rc = ibv_create_qp(c->pd, &ra);
-  if (!c->rc) die("ibv_create_qp RC");
+  c->ctl = ibv_create_qp(c->pd, &ra);
+  if (!c->ctl) die("ibv_create_qp control");
   to_init(c, c->uc);
-  to_init(c, c->rc);
+  to_init(c, c->ctl);
 }
 
 /* RESET -> INIT. Receive buffers can be posted only from INIT on. */
@@ -301,17 +302,17 @@ static void connect_qps(struct conn *c, const struct params *p, struct qp_info *
   struct qp_info l = {0};
   srand48(getpid() ^ time(NULL));
   l.uc_qpn = c->uc->qp_num;
-  l.rc_qpn = c->rc->qp_num;
+  l.ctl_qpn = c->ctl->qp_num;
   l.uc_psn = lrand48() & 0xffffff;
-  l.rc_psn = lrand48() & 0xffffff;
+  l.ctl_psn = lrand48() & 0xffffff;
   memcpy(l.gid, c->gid.raw, 16);
   l.addr = (uintptr_t)c->data;
   l.rkey = c->data_mr->rkey;
   if (write_full(c->sock, &l, sizeof(l)) || read_full(c->sock, remote, sizeof(*remote)))
     die("QP info exchange");
-  uint8_t t = qp_timeout_for(p->rtt_us / 1000.0);
+  (void)p;
   to_rts(c, c->uc, 0, remote->uc_qpn, remote->uc_psn, l.uc_psn, remote->gid, 0);
-  to_rts(c, c->rc, 1, remote->rc_qpn, remote->rc_psn, l.rc_psn, remote->gid, t);
+  to_rts(c, c->ctl, 0, remote->ctl_qpn, remote->ctl_psn, l.ctl_psn, remote->gid, 0);
   char b = 1;
   if (write_full(c->sock, &b, 1) || read_full(c->sock, &b, 1)) die("sync");
 }
@@ -381,11 +382,15 @@ static int run_receiver(struct opts *o, int sock) {
   struct ibv_wc wc[64];
 
   if (o->verbose)
-    printf("receiver: %lu blocks of %u B, window %lu slots (%.0f MiB), status every %.1f ms, RC timeout %u\n",
+    printf("receiver: %lu blocks of %u B, window %lu slots (%.0f MiB), status every %.1f ms\n",
            (unsigned long)p.nblocks, p.block, (unsigned long)p.nslots,
-           p.nslots * (double)p.block / (1 << 20), p.status_us / 1000.0, qp_timeout_for(p.rtt_us / 1000.0));
+           p.nslots * (double)p.block / (1 << 20), p.status_us / 1000.0);
 
-  int done_sent = 0;
+  /* After the last block the receiver keeps sending statuses (a lost final
+   * status must not leave the sender waiting) until the sender confirms over
+   * TCP that it saw everything, or for at most 30 s. */
+  uint64_t finished_at = 0;
+  int sender_gone = 0;
   for (;;) {
     int n = ibv_poll_cq(c.dcq, 64, wc);
     if (n < 0) die("ibv_poll_cq data");
@@ -395,12 +400,10 @@ static int run_receiver(struct opts *o, int sock) {
         exit(1);
       }
       uint64_t b = sr_rx_block_of(&rx, ntohl(wc[i].imm_data));
-      if (b != UINT64_MAX && p.verify) {
-        uint64_t got;
-        memcpy(&got, c.data + (b % p.nslots) * p.block, sizeof(got));
-        if (got != b) { bad_data++; continue; }   /* treat as not received */
-      }
-      sr_rx_on_block(&rx, b);
+      uint64_t hdr[2] = { UINT64_MAX, 0 };     /* block number, transmission number */
+      if (b != UINT64_MAX) memcpy(hdr, c.data + (b % p.nslots) * p.block, sizeof(hdr));
+      if (b != UINT64_MAX && p.verify && hdr[0] != b) { bad_data++; continue; }   /* not received */
+      sr_rx_on_block(&rx, b, b != UINT64_MAX ? hdr[1] : 0);
     }
     consumed += n;
     if (c.rq_depth - consumed < rq_min) rq_min = c.rq_depth - consumed;
@@ -422,22 +425,33 @@ static int run_receiver(struct opts *o, int sock) {
     last_loop = now;
     int finished = rx.base >= p.nblocks;
     int gap = rx.new_gap && now - last_gap >= gap_min;
-    if ((now >= next_status || gap || (finished && !done_sent)) && ctrl_inflight < CTRL_SEND_BUFS) {
+    int final = finished && !finished_at;   /* first status after the last block */
+    if ((now >= next_status || gap || final) && ctrl_inflight < CTRL_SEND_BUFS) {
       struct sr_status *st = (struct sr_status *)(c.ctrl + ctrl_next * c.ctrl_buf);
       sr_rx_status(&rx, st);
       struct ibv_sge sge = { .addr = (uintptr_t)st, .length = (uint32_t)sr_status_size(st),
                              .lkey = c.ctrl_mr->lkey };
       struct ibv_send_wr wr = { .sg_list = &sge, .num_sge = 1, .opcode = IBV_WR_SEND,
                                 .send_flags = IBV_SEND_SIGNALED }, *bad;
-      { int prc = ibv_post_send(c.rc, &wr, &bad); if (prc) die_rc("ibv_post_send status", prc); }
+      { int prc = ibv_post_send(c.ctl, &wr, &bad); if (prc) die_rc("ibv_post_send status", prc); }
       ctrl_inflight++;
       statuses++;
       ctrl_next = (ctrl_next + 1) % CTRL_SEND_BUFS;
       if (gap) last_gap = now;
       if (now >= next_status) next_status = now + interval;
-      if (finished) done_sent = 1;
+      if (final) finished_at = now;
+      /* once per status: has the sender finished (or gone)? */
+      struct pollfd pf = { .fd = sock, .events = POLLIN };
+      if (poll(&pf, 1, 0) > 0) { sender_gone = 1; }
     }
-    if (done_sent && ctrl_inflight == 0) break;
+    if (sender_gone) {
+      if (!finished) { fprintf(stderr, "uc_sr_bw: sender closed the connection before the end\n"); exit(1); }
+      break;
+    }
+    if (finished_at && now - finished_at > 30000000000ull) {
+      fprintf(stderr, "uc_sr_bw: no confirmation from the sender after 30 s\n");
+      break;
+    }
 
     if ((o->verbose || log) && now >= next_report) {
       double dt = (now - last_report) / 1e9;
@@ -484,7 +498,7 @@ static void post_ctrl_recv(struct conn *c, int i) {
   struct ibv_sge sge = { .addr = (uintptr_t)(c->ctrl + i * c->ctrl_buf), .length = (uint32_t)c->ctrl_buf,
                          .lkey = c->ctrl_mr->lkey };
   struct ibv_recv_wr wr = { .wr_id = (uint64_t)i, .sg_list = &sge, .num_sge = 1 }, *bad;
-  { int prc = ibv_post_recv(c->rc, &wr, &bad); if (prc) die_rc("ibv_post_recv RC", prc); }
+  { int prc = ibv_post_recv(c->ctl, &wr, &bad); if (prc) die_rc("ibv_post_recv control", prc); }
 }
 
 static int run_sender(struct opts *o, int sock) {
@@ -515,18 +529,17 @@ static int run_sender(struct opts *o, int sock) {
 
   uint64_t rtt_ns = (uint64_t)(rtt_ms * 1e6), interval = p.status_us * 1000;
   struct sr_tx tx;
-  if (sr_tx_init(&tx, p.nblocks, p.nslots, rtt_ns + rtt_ns / 20 + 1000000, 2 * rtt_ns + 4 * interval))
+  if (sr_tx_init(&tx, p.nblocks, p.nslots, 2 * rtt_ns + 4 * interval))
     die("sender state");
   struct sr_loss loss;
   sr_loss_init(&loss, o->loss, o->burst, o->seed);
 
   printf("sender: %.2f GiB in %lu blocks of %lu B; window %lu slots = %.0f MiB (%.1f x BDP at %.0f Gb/s); "
-         "RTT %.2f ms; status every %.1f ms; RC timeout %u; GID index %d; loss %.2g burst %u; rate %s\n",
+         "RTT %.2f ms; status every %.1f ms; GID index %d; loss %.2g burst %u; rate %s\n",
          p.nblocks * (double)p.block / 1073741824.0, (unsigned long)p.nblocks, (unsigned long)o->block,
          (unsigned long)p.nslots, p.nslots * (double)p.block / (1 << 20),
          p.nslots * (double)p.block / ((o->rate_gbps > 0 ? o->rate_gbps : 100) * 1e9 / 8 * rtt_ms / 1e3),
-         o->rate_gbps > 0 ? o->rate_gbps : 100, rtt_ms, o->status_ms, qp_timeout_for(rtt_ms),
-         c.gid_index, o->loss, o->burst, o->rate_gbps > 0 ? "limited by -r" : "port (dcb) or line rate");
+         o->rate_gbps > 0 ? o->rate_gbps : 100, rtt_ms, o->status_ms, c.gid_index, o->loss, o->burst, o->rate_gbps > 0 ? "limited by -r" : "port (dcb) or line rate");
 
   struct ibv_send_wr wr[POST_BATCH], *bad;
   struct ibv_sge sge[POST_BATCH];
@@ -539,11 +552,20 @@ static int run_sender(struct opts *o, int sock) {
   FILE *log = open_log(o, "t_s,goodput_gbps,offered_gbps,new_blocks,retx_blocks,nack_lost,"
                           "timeout_lost,simulated_drops,loss_pct,in_flight,statuses");
 
+  /* no status for this long: the receiver or the path is gone */
+  uint64_t watchdog = 20 * rtt_ns + 50 * interval;
+  if (watchdog < 5000000000ull) watchdog = 5000000000ull;
+  tx.last_status_ns = t0;
   while (tx.base < p.nblocks) {
     /* statuses */
     int cn = ibv_poll_cq(c.ccq, 64, wc);
     if (cn < 0) die("ibv_poll_cq control");
     uint64_t now = now_ns();
+    if (now - tx.last_status_ns > watchdog) {
+      fprintf(stderr, "uc_sr_bw: no status from the receiver for %.1f s, giving up\n",
+              (now - tx.last_status_ns) / 1e9);
+      exit(1);
+    }
     for (int i = 0; i < cn; i++) {
       if (wc[i].status != IBV_WC_SUCCESS) {
         fprintf(stderr, "uc_sr_bw: control receive error %s\n", ibv_wc_status_str(wc[i].status));
@@ -571,12 +593,12 @@ static int run_sender(struct opts *o, int sock) {
       if (bytes_per_ns > 0 && wire_bytes + o->block > (now - t0) * bytes_per_ns + 64 * o->block) break;
       uint64_t b = sr_tx_pick(&tx);
       if (b == UINT64_MAX) break;
-      sr_tx_sent(&tx, b, now);
+      uint64_t hdr[2] = { b, sr_tx_sent(&tx, b, now) };   /* block number, transmission number */
       wire_bytes += o->block;
       if (sr_loss_drop(&loss)) continue;
       uint64_t slot = b % p.nslots;
       char *src = c.data + slot * o->block;
-      memcpy(src, &b, sizeof(b));       /* block number in the first 8 bytes */
+      memcpy(src, hdr, sizeof(hdr));    /* in the first 16 bytes */
       sge[k] = (struct ibv_sge){ .addr = (uintptr_t)src, .length = (uint32_t)o->block, .lkey = c.data_mr->lkey };
       memset(&wr[k], 0, sizeof(wr[k]));
       wr[k].sg_list = &sge[k];
@@ -624,6 +646,8 @@ static int run_sender(struct opts *o, int sock) {
     }
   }
   double secs = (now_ns() - t0) / 1e9;
+  char done = 1;
+  if (write_full(sock, &done, 1)) fprintf(stderr, "uc_sr_bw: could not confirm the end to the receiver\n");
   double bytes = p.nblocks * (double)o->block;
   printf("sender: %.2f GiB in %.3f s = %.2f Gb/s goodput, %.2f Gb/s offered "
          "(%lu new + %lu retransmitted blocks; %lu by NACK, %lu by timeout; %lu simulated drops)\n",

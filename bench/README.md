@@ -14,16 +14,28 @@ handling moves to software, where it can be selective.
 - **Data:** one UC QP, `RDMA WRITE with immediate`, one block per message
   (default 16 KiB). The immediate is the block number. A block that loses any
   packet is dropped whole by the receiving NIC and produces no completion.
-  Block *b* lands in receiver slot *b* mod *slots*; the first 8 bytes carry *b*
-  so the receiver can check placement (`-n` turns the check off).
-- **Control:** one RC QP. The receiver sends a status every `-I` ms and as soon
-  as a gap appears (at most once per ms): its lowest missing block, its highest
-  received block, and a bitmap of the blocks in between.
-- **Sender:** retransmits a block the bitmap shows missing once its last
-  transmission is older than about one RTT (so it had time to arrive), and any
-  block above the receiver's highest after a timeout of 2 RTT + 4 intervals
-  (tail losses the receiver cannot see). New blocks go out only while they fit
-  in the receiver's window.
+  Block *b* lands in receiver slot *b* mod *slots*. The first 16 bytes carry
+  *b* (so the receiver can check placement; `-n` turns the check off) and the
+  **transmission number**, which grows by one with every write, first send or
+  retransmission.
+- **Control:** a second UC QP (SEND). The receiver sends a status every `-I` ms
+  and as soon as a gap appears (at most once per ms): its lowest missing block,
+  its highest received block, the highest transmission number it has seen,
+  and a bitmap of the blocks in between. Statuses are cumulative, so a lost
+  status is simply replaced by the next one. (The first version used RC here:
+  when the loss also hit the control channel, RC stopped for its
+  retransmission timeout, tens of ms, and then delivered old statuses in a
+  burst, which caused a retransmission storm in the lab.) The end of the
+  transfer is confirmed over the TCP connection; until then the receiver keeps
+  sending statuses, and the sender gives up after 5 s without any.
+- **Sender:** writes on one QP arrive in order, so a block the bitmap shows
+  missing is lost **if its last transmission number is lower than the highest
+  one the receiver has seen**: something sent after it arrived. No timer, not
+  fooled by late statuses, and lost retransmissions are found the same way.
+  Only writes sent after the last one that arrived (losses at the tail of the
+  flow) need a timeout, 2 RTT + 4 intervals, used only when the receiver's
+  transmission number stopped advancing while statuses still arrive. New
+  blocks go out only while they fit in the receiver's window.
 - **Simulated loss:** the lab does not drop packets, so `-l P` makes the sender
   skip a fraction P of its transmissions (first sends and retransmissions alike),
   in bursts of `-B` blocks. The receiver sees exactly what a real loss looks
@@ -104,7 +116,7 @@ missing on the receiver.
    keep up with the message rate (about 2 M blocks/s at 70 Gb/s with 4 KiB)?
 2. **Lab, simulated loss** (`-l 0.001`, `0.01`, `0.05`; `-B 1` and `16`): every
    block arrives (`duplicates`, `bad data` near 0), retransmissions ≈ drops.
-   Use `-R 146` to make hold-off and timeouts as long as on the SC path.
+   Use `-R 146` to make the window and timeouts as long as on the SC path.
 3. **SC path:** UC with the port at 60, 70 and 80 Gb/s, against RC at 60
    (58.9 Gb/s at SC26).
 
@@ -113,10 +125,18 @@ missing on the receiver.
 | Block | Loss per block | Size | Goodput / ideal | Retransmissions | Duplicates |
 |---|---|---|---|---|---|
 | 16 KiB | 0 | 10 GiB | 100% | 0 | 0 |
-| 16 KiB | 1e-3 | 10 GiB | 90.6% | 631 | 0 |
-| 16 KiB | 1e-2 | 100 GiB | 91.4% | 66 229 | 0 |
-| 4 KiB | 1e-2 | 10 GiB | 69.5% | 26 651 | 0 |
-| 16 KiB | 1e-2, bursts of 16 | 10 GiB | 87.9% | 6 560 | 0 |
+| 16 KiB | 1e-3 | 10 GiB | 91.2% | 631 | 0 |
+| 16 KiB | 1e-2 | 10 GiB | 77.7% | 6 714 | 0 |
+| 16 KiB | 1e-2 | 100 GiB | 91.8% | 66 229 | 0 |
+| 4 KiB | 1e-2 | 10 GiB | 77.1% | 26 651 | 0 |
+| 16 KiB | 1e-2, bursts of 16 | 10 GiB | 90.5% | 6 560 | 0 |
+| 16 KiB | 5e-2, bursts of 64, window 4 × BDP | 10 GiB | 77.3% | 32 128 | 0 |
+
+Retransmissions equal drops exactly: no block is resent unless it was lost.
+With a bad control channel (half the statuses lost, the rest held 70 ms out
+of every 100 ms and delivered late) every block still arrives once, with no
+extra retransmissions; goodput drops (61.6% at 146 ms with 1e-2 loss, 45.5% in
+the lab-like case) because the window cannot advance while statuses are held.
 
 Short transfers lose most to the last recoveries (about 1.5 RTT each at the
 end). In long ones the cost is blocks lost twice, which hold the window for 3

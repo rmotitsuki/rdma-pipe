@@ -15,11 +15,17 @@
  *     base       lowest block not yet received
  *     highest    1 + highest block received
  *     bits       one bit per block in [base, highest): 1 = received
- *   The sender retransmits a block the status shows missing once its last
- *   transmission is older than the hold-off (about one RTT, so that
- *   transmission had time to arrive and be reported), and any block at or
- *   above highest once it is older than the retransmission timeout (tail
- *   losses, which the receiver cannot see).
+ *     txseq      highest transmission number received
+ *   Every transmission (first or repeated) carries a transmission number
+ *   that grows by one per write. Writes of one queue pair arrive in the
+ *   order they were sent, so a block whose last transmission has a lower
+ *   number than txseq and that the status shows missing was lost: something
+ *   sent after it has arrived. This needs no timer, is not fooled by a
+ *   status that arrives late or by a slow control channel, and also finds
+ *   lost retransmissions. Only the transmissions sent after the newest one
+ *   that arrived (tail losses: nothing behind them reveals them) need a
+ *   timeout, used only when txseq has stopped advancing for a whole timeout
+ *   while statuses still arrive.
  */
 #ifndef UC_SR_CORE_H
 #define UC_SR_CORE_H
@@ -37,6 +43,7 @@ struct sr_status {
   uint64_t seq;
   uint64_t base;
   uint64_t highest;
+  uint64_t txseq;     /* highest transmission number received */
   uint64_t bits[];    /* bit i of the bitmap = block base + i received */
 };
 
@@ -68,6 +75,7 @@ struct sr_rx {
   uint64_t stale;     /* immediates outside the window */
   uint64_t skipped;   /* blocks found missing when a later one arrived (losses seen) */
   uint64_t seq;
+  uint64_t txseq;     /* highest transmission number received */
   int new_gap;        /* a gap opened since the last status */
 };
 
@@ -94,8 +102,10 @@ static inline uint64_t sr_rx_block_of(const struct sr_rx *rx, uint32_t imm) {
   return b < rx->nblocks ? b : UINT64_MAX;
 }
 
-/* Record block b. Returns 1 if new, 0 if duplicate or stale. */
-static inline int sr_rx_on_block(struct sr_rx *rx, uint64_t b) {
+/* Record block b, carried by transmission number txseq. Returns 1 if new,
+ * 0 if duplicate or stale. */
+static inline int sr_rx_on_block(struct sr_rx *rx, uint64_t b, uint64_t txseq) {
+  if (txseq > rx->txseq) rx->txseq = txseq;
   if (b == UINT64_MAX || b < rx->base || b >= rx->base + rx->nslots || b >= rx->nblocks) {
     rx->stale++;
     return 0;
@@ -132,6 +142,7 @@ static inline void sr_rx_status(struct sr_rx *rx, struct sr_status *st) {
   st->seq = ++rx->seq;
   st->base = rx->base;
   st->highest = rx->highest;
+  st->txseq = rx->txseq;
   uint64_t span = rx->highest - rx->base;
   st->nwords = (uint32_t)((span + 63) / 64);
   for (uint64_t i = 0; i < st->nwords; i++)
@@ -151,11 +162,14 @@ struct sr_tx {
   uint64_t highest;     /* receiver's highest from the latest status */
   uint64_t last_seq;
   uint64_t *last_send;  /* per slot, ns */
+  uint64_t *last_txseq; /* per slot: number of its latest transmission */
+  uint64_t txseq;       /* transmissions so far (the last one's number) */
+  uint64_t seen_txseq;  /* receiver's txseq from the latest status */
+  uint64_t seen_moved_ns; /* when seen_txseq last advanced */
   uint32_t *tx_count;   /* per slot */
   uint8_t *queued;      /* per slot: in the retransmit queue */
   uint64_t *rq;         /* retransmit queue (ring of block numbers) */
   uint64_t rq_cap, rq_head, rq_tail;
-  uint64_t holdoff_ns;  /* RTT + status interval */
   uint64_t rto_ns;      /* timeout for blocks the receiver has not reported */
   uint64_t last_status_ns; /* when the latest status arrived */
   /* stats */
@@ -164,22 +178,22 @@ struct sr_tx {
 };
 
 static inline int sr_tx_init(struct sr_tx *tx, uint64_t nblocks, uint64_t nslots,
-                             uint64_t holdoff_ns, uint64_t rto_ns) {
+                             uint64_t rto_ns) {
   memset(tx, 0, sizeof(*tx));
   tx->nblocks = nblocks;
   tx->nslots = nslots;
-  tx->holdoff_ns = holdoff_ns;
   tx->rto_ns = rto_ns;
   tx->rq_cap = nslots + 1;
   tx->last_send = calloc(nslots, sizeof(uint64_t));
+  tx->last_txseq = calloc(nslots, sizeof(uint64_t));
   tx->tx_count = calloc(nslots, sizeof(uint32_t));
   tx->queued = calloc(nslots, 1);
   tx->rq = calloc(tx->rq_cap, sizeof(uint64_t));
-  return (tx->last_send && tx->tx_count && tx->queued && tx->rq) ? 0 : -1;
+  return (tx->last_send && tx->last_txseq && tx->tx_count && tx->queued && tx->rq) ? 0 : -1;
 }
 
 static inline void sr_tx_free(struct sr_tx *tx) {
-  free(tx->last_send); free(tx->tx_count); free(tx->queued); free(tx->rq);
+  free(tx->last_send); free(tx->last_txseq); free(tx->tx_count); free(tx->queued); free(tx->rq);
 }
 
 static inline void sr_tx_queue(struct sr_tx *tx, uint64_t b) {
@@ -209,12 +223,15 @@ static inline uint64_t sr_tx_pick(struct sr_tx *tx) {
   return UINT64_MAX;
 }
 
-/* Record a transmission of b at time now (also for simulated drops). */
-static inline void sr_tx_sent(struct sr_tx *tx, uint64_t b, uint64_t now) {
+/* Record a transmission of b at time now (also for simulated drops).
+ * Returns its transmission number, to be carried with the block. */
+static inline uint64_t sr_tx_sent(struct sr_tx *tx, uint64_t b, uint64_t now) {
   uint64_t s = b % tx->nslots;
   if (tx->tx_count[s] == 0) tx->tx_new++; else tx->tx_retx++;
   tx->tx_count[s]++;
   tx->last_send[s] = now;
+  tx->last_txseq[s] = ++tx->txseq;
+  return tx->txseq;
 }
 
 static inline void sr_tx_count_acked(struct sr_tx *tx, uint64_t from, uint64_t to) {
@@ -235,6 +252,7 @@ static inline void sr_tx_on_status(struct sr_tx *tx, const struct sr_status *st,
     tx->base = st->base;
   }
   if (st->highest > tx->highest) tx->highest = st->highest;
+  if (st->txseq > tx->seen_txseq) { tx->seen_txseq = st->txseq; tx->seen_moved_ns = now; }
   uint64_t span = st->highest > st->base ? st->highest - st->base : 0;
   for (uint64_t i = 0; i < st->nwords; i++) {
     uint64_t miss = ~st->bits[i];
@@ -244,7 +262,7 @@ static inline void sr_tx_on_status(struct sr_tx *tx, const struct sr_status *st,
       miss &= miss - 1;
       if (b < tx->base || b >= tx->next) continue;
       uint64_t s = b % tx->nslots;
-      if (!tx->queued[s] && now - tx->last_send[s] >= tx->holdoff_ns) {
+      if (!tx->queued[s] && tx->last_txseq[s] < st->txseq) {   /* a later write arrived */
         sr_tx_queue(tx, b);
         tx->nack_retx++;
       }
@@ -252,24 +270,24 @@ static inline void sr_tx_on_status(struct sr_tx *tx, const struct sr_status *st,
   }
 }
 
-/* Retransmission timeout for blocks the receiver has not reported on yet
- * (at or above its highest). A block counts as lost only if it is older than
- * the timeout AND a status arrived at least one hold-off after it was sent:
- * that status was generated after the block should have landed, so its
- * highest would have covered it. Without fresh statuses nothing is
- * retransmitted by timeout (a late status is not a loss). Blocks were first
- * sent in order, so the scan stops at the first young one sent only once. */
+/* Tail timeout. While writes keep arriving, every loss shows up through a
+ * later arrival (sr_tx_on_status). Only when the receiver's txseq has not
+ * advanced for a whole timeout while statuses still arrive (writes stopped
+ * arriving: the last ones were lost) are the transmissions sent after the
+ * newest arrival and older than the timeout repeated. The scan covers the
+ * whole window, so it is rate limited by restarting the stall clock. */
 static inline void sr_tx_rto_scan(struct sr_tx *tx, uint64_t now) {
-  uint64_t from = tx->highest > tx->base ? tx->highest : tx->base;
-  for (uint64_t b = from; b < tx->next; b++) {
+  if (tx->txseq == tx->seen_txseq) return;                     /* nothing outstanding */
+  if (now - tx->seen_moved_ns < tx->rto_ns || now - tx->last_status_ns > tx->rto_ns) return;
+  for (uint64_t b = tx->base; b < tx->next; b++) {
     uint64_t s = b % tx->nslots;
-    uint64_t sent = tx->last_send[s];
-    if (now - sent >= tx->rto_ns && tx->last_status_ns >= sent + tx->holdoff_ns) {
-      if (!tx->queued[s]) { sr_tx_queue(tx, b); tx->rto_retx++; }
-    } else if (tx->tx_count[s] <= 1) {
-      break;
+    if (tx->last_txseq[s] > tx->seen_txseq && now - tx->last_send[s] >= tx->rto_ns &&
+        !tx->queued[s]) {
+      sr_tx_queue(tx, b);
+      tx->rto_retx++;
     }
   }
+  tx->seen_moved_ns = now;
 }
 
 /* ------------------------------------------------------------------ */
