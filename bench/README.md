@@ -1,0 +1,102 @@
+# uc_sr_bw: selective repeat over UC (phase 1)
+
+Benchmark for the UC-SR plan: can a host move data over **UC** queue pairs and
+recover lost blocks with **selective retransmission in software**, at the rates
+of the SC path (60–80 Gb/s, 146 ms RTT), with acceptable CPU?
+
+RC recovers from loss with go-back-N: one lost packet resends everything in
+flight. At SC26, with our traffic in the lowest-priority class, that collapsed a
+transfer from 58.9 Gb/s to 2.2 Gb/s. UC has no retransmission at all, so loss
+handling moves to software, where it can be selective.
+
+## How it works
+
+- **Data:** one UC QP, `RDMA WRITE with immediate`, one block per message
+  (default 16 KiB). The immediate is the block number. A block that loses any
+  packet is dropped whole by the receiving NIC and produces no completion.
+  Block *b* lands in receiver slot *b* mod *slots*; the first 8 bytes carry *b*
+  so the receiver can check placement (`-n` turns the check off).
+- **Control:** one RC QP. The receiver sends a status every `-I` ms and as soon
+  as a gap appears (at most once per ms): its lowest missing block, its highest
+  received block, and a bitmap of the blocks in between.
+- **Sender:** retransmits a block the bitmap shows missing once its last
+  transmission is older than about one RTT (so it had time to arrive), and any
+  block above the receiver's highest after a timeout of 2 RTT + 4 intervals
+  (tail losses the receiver cannot see). New blocks go out only while they fit
+  in the receiver's window.
+- **Simulated loss:** the lab does not drop packets, so `-l P` makes the sender
+  skip a fraction P of its transmissions (first sends and retransmissions alike),
+  in bursts of `-B` blocks. The receiver sees exactly what a real loss looks
+  like: a missing completion.
+
+The state machine is in `uc_sr_core.h`, with no verbs, so `uc_sr_test` can run
+it over a simulated link (rate, delay, loss) on any machine.
+
+## Build
+
+```bash
+make bench          # bench/uc_sr_bw and bench/uc_sr_test
+make bench-test     # simulated-link scenarios; exits 1 if any block is lost or duplicated
+```
+
+`uc_sr_test GBPS RTT_MS BLOCK_KIB WINDOW_BDP LOSS BURST GIB` runs one scenario,
+for example `./bench/uc_sr_test 60 146 16 3 0.01 1 100`.
+
+## Run
+
+Receiver first, then sender. The sender chooses block size, window, total size
+and RTT; the receiver takes them from it.
+
+```bash
+# receiver
+sudo numactl -N0 -m0 ./bench/uc_sr_bw -v
+# sender
+sudo numactl -N1 -m0 ./bench/uc_sr_bw -v -b 16K -s 50G -r 60 <receiver IPv4>
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-b SIZE` | 16K | block size (one UC message) |
+| `-w SIZE` | 3 × BDP | window; default from `-r` (or 100 Gb/s) and the RTT, at least 256 MiB. Allocated and registered on both hosts |
+| `-s SIZE` | 10G | total to transfer |
+| `-r GBPS` | none | software rate limit; without it, use `dcb maxrate` on the sender's port |
+| `-R MS` | measured | RTT; default from the TCP setup connection |
+| `-I MS` | 5 | status interval |
+| `-l P`, `-B N` | 0, 1 | simulated loss and burst length |
+| `-T 1\|2` | 2 | RoCE version for the automatic GID; `-d DEV -x INDEX` to choose by hand |
+| `-p PORT` | 18600 | TCP setup port |
+
+Both sides print goodput, duplicates and CPU time (user + system, as % of one
+core). The sender also prints offered rate, retransmissions (by NACK and by
+timeout) and how many transmissions each block needed.
+
+## Phase 1 test plan
+
+1. **Lab, no loss** (`-l 0`): goodput against `ib_write_bw` at the same rate,
+   and CPU per side, for `-b 4K`, `16K` and `64K`. Question: does one core
+   keep up with the message rate (about 2 M blocks/s at 70 Gb/s with 4 KiB)?
+2. **Lab, simulated loss** (`-l 0.001`, `0.01`, `0.05`; `-B 1` and `16`): every
+   block arrives (`duplicates`, `bad data` near 0), retransmissions ≈ drops.
+   Use `-R 146` to make hold-off and timeouts as long as on the SC path.
+3. **SC path:** UC with the port at 60, 70 and 80 Gb/s, against RC at 60
+   (58.9 Gb/s at SC26).
+
+## Simulated results (`uc_sr_test`, 60 Gb/s, 146 ms, window 3 × BDP)
+
+| Block | Loss per block | Size | Goodput / ideal | Retransmissions | Duplicates |
+|---|---|---|---|---|---|
+| 16 KiB | 0 | 10 GiB | 100% | 0 | 0 |
+| 16 KiB | 1e-3 | 10 GiB | 90.6% | 631 | 0 |
+| 16 KiB | 1e-2 | 100 GiB | 91.4% | 66 229 | 0 |
+| 4 KiB | 1e-2 | 10 GiB | 69.5% | 26 651 | 0 |
+| 16 KiB | 1e-2, bursts of 16 | 10 GiB | 87.9% | 6 560 | 0 |
+
+Short transfers lose most to the last recoveries (about 1.5 RTT each at the
+end). In long ones the cost is blocks lost twice, which hold the window for 3
+RTT: a window of 4 × BDP or more absorbs them.
+
+## Not in phase 1
+
+- Several UC QPs or receive threads (if one core is not enough).
+- Rate control (AIMD on the NACK rate): phase 3.
+- Integration in rdsend/rdrecv: phase 2.

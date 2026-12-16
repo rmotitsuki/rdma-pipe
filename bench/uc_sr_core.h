@@ -1,0 +1,302 @@
+/*
+ * uc_sr_core.h - selective-repeat state machine for uc_sr_bw.
+ *
+ * Transport-independent: no verbs here, so the same code runs in the
+ * benchmark and in the simulated-link test (uc_sr_test.c).
+ *
+ * Model
+ *   The transfer is nblocks fixed-size blocks. The receiver has nslots slots;
+ *   block b lands in slot b % nslots. The sender may send block b only while
+ *   b < base + nslots, where base is the receiver's lowest missing block, so a
+ *   slot is never overwritten before its previous block was received.
+ *
+ *   The receiver keeps a bitmap of received slots and reports, at a fixed
+ *   interval and whenever a new gap appears, a status:
+ *     base       lowest block not yet received
+ *     highest    1 + highest block received
+ *     bits       one bit per block in [base, highest): 1 = received
+ *   The sender retransmits a block the status shows missing once its last
+ *   transmission is older than the hold-off (about one RTT, so that
+ *   transmission had time to arrive and be reported), and any block at or
+ *   above highest once it is older than the retransmission timeout (tail
+ *   losses, which the receiver cannot see).
+ */
+#ifndef UC_SR_CORE_H
+#define UC_SR_CORE_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define SR_STATUS_MAGIC 0x55435352u /* "UCSR" */
+
+struct sr_status {
+  uint32_t magic;
+  uint32_t nwords;    /* 64-bit words in bits[] */
+  uint64_t seq;
+  uint64_t base;
+  uint64_t highest;
+  uint64_t bits[];    /* bit i of the bitmap = block base + i received */
+};
+
+static inline size_t sr_status_size_words(uint64_t nwords) {
+  return offsetof(struct sr_status, bits) + nwords * sizeof(uint64_t);
+}
+static inline size_t sr_status_size(const struct sr_status *st) {
+  return sr_status_size_words(st->nwords);
+}
+/* Largest status for a window of nslots blocks. */
+static inline size_t sr_status_max(uint64_t nslots) {
+  return sr_status_size_words(nslots / 64 + 1);
+}
+
+/* Round a slot count up to a multiple of 64 (the bitmaps rely on it). */
+static inline uint64_t sr_round_slots(uint64_t n) { return (n + 63) & ~63ull; }
+
+/* ------------------------------------------------------------------ */
+/* Receiver                                                            */
+/* ------------------------------------------------------------------ */
+
+struct sr_rx {
+  uint64_t nblocks, nslots;
+  uint64_t base;      /* lowest block not received */
+  uint64_t highest;   /* 1 + highest block received */
+  uint64_t *bits;     /* received bit per slot */
+  uint64_t received;  /* unique blocks */
+  uint64_t dups;      /* duplicates (already received) */
+  uint64_t stale;     /* immediates outside the window */
+  uint64_t seq;
+  int new_gap;        /* a gap opened since the last status */
+};
+
+static inline int sr_rx_init(struct sr_rx *rx, uint64_t nblocks, uint64_t nslots) {
+  memset(rx, 0, sizeof(*rx));
+  rx->nblocks = nblocks;
+  rx->nslots = nslots;
+  rx->bits = calloc(nslots / 64, sizeof(uint64_t));   /* nslots % 64 == 0 */
+  return rx->bits ? 0 : -1;
+}
+
+static inline void sr_rx_free(struct sr_rx *rx) { free(rx->bits); rx->bits = NULL; }
+
+static inline int sr_bit(const uint64_t *bits, uint64_t i) { return (bits[i >> 6] >> (i & 63)) & 1; }
+static inline void sr_set(uint64_t *bits, uint64_t i) { bits[i >> 6] |= 1ull << (i & 63); }
+static inline void sr_clr(uint64_t *bits, uint64_t i) { bits[i >> 6] &= ~(1ull << (i & 63)); }
+
+/* Block number from a 32-bit immediate: blocks in flight are within
+ * [base, base + nslots), and nslots < 2^31. Returns UINT64_MAX if outside. */
+static inline uint64_t sr_rx_block_of(const struct sr_rx *rx, uint32_t imm) {
+  uint32_t delta = imm - (uint32_t)rx->base;
+  if (delta >= rx->nslots) return UINT64_MAX;
+  uint64_t b = rx->base + delta;
+  return b < rx->nblocks ? b : UINT64_MAX;
+}
+
+/* Record block b. Returns 1 if new, 0 if duplicate or stale. */
+static inline int sr_rx_on_block(struct sr_rx *rx, uint64_t b) {
+  if (b == UINT64_MAX || b < rx->base || b >= rx->base + rx->nslots || b >= rx->nblocks) {
+    rx->stale++;
+    return 0;
+  }
+  uint64_t s = b % rx->nslots;
+  if (sr_bit(rx->bits, s)) {
+    rx->dups++;
+    return 0;
+  }
+  sr_set(rx->bits, s);
+  rx->received++;
+  if (b > rx->highest) rx->new_gap = 1;   /* skipped at least one block */
+  if (b + 1 > rx->highest) rx->highest = b + 1;
+  while (rx->base < rx->highest && sr_bit(rx->bits, rx->base % rx->nslots)) {
+    sr_clr(rx->bits, rx->base % rx->nslots);  /* slot free for base + nslots */
+    rx->base++;
+  }
+  return 1;
+}
+
+/* 64 slot bits starting at slot s (nslots is a multiple of 64). */
+static inline uint64_t sr_get64(const uint64_t *bits, uint64_t nslots, uint64_t s) {
+  uint64_t nw = nslots / 64, w = s >> 6, off = s & 63;
+  uint64_t lo = bits[w] >> off;
+  return off ? lo | (bits[(w + 1) % nw] << (64 - off)) : lo;
+}
+
+/* Fill a status: bitmap of [base, highest). st must hold sr_status_max(nslots). */
+static inline void sr_rx_status(struct sr_rx *rx, struct sr_status *st) {
+  st->magic = SR_STATUS_MAGIC;
+  st->seq = ++rx->seq;
+  st->base = rx->base;
+  st->highest = rx->highest;
+  uint64_t span = rx->highest - rx->base;
+  st->nwords = (uint32_t)((span + 63) / 64);
+  for (uint64_t i = 0; i < st->nwords; i++)
+    st->bits[i] = sr_get64(rx->bits, rx->nslots, (rx->base + 64 * i) % rx->nslots);
+  if (span & 63) st->bits[st->nwords - 1] &= (1ull << (span & 63)) - 1;
+  rx->new_gap = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Sender                                                              */
+/* ------------------------------------------------------------------ */
+
+struct sr_tx {
+  uint64_t nblocks, nslots;
+  uint64_t next;        /* next new block */
+  uint64_t base;        /* receiver's base from the latest status */
+  uint64_t highest;     /* receiver's highest from the latest status */
+  uint64_t last_seq;
+  uint64_t *last_send;  /* per slot, ns */
+  uint32_t *tx_count;   /* per slot */
+  uint8_t *queued;      /* per slot: in the retransmit queue */
+  uint64_t *rq;         /* retransmit queue (ring of block numbers) */
+  uint64_t rq_cap, rq_head, rq_tail;
+  uint64_t holdoff_ns;  /* RTT + status interval */
+  uint64_t rto_ns;      /* timeout for blocks the receiver has not reported */
+  /* stats */
+  uint64_t tx_new, tx_retx, nack_retx, rto_retx, statuses;
+  uint64_t retx_hist[4]; /* blocks acked after 1, 2, 3, 4+ transmissions */
+};
+
+static inline int sr_tx_init(struct sr_tx *tx, uint64_t nblocks, uint64_t nslots,
+                             uint64_t holdoff_ns, uint64_t rto_ns) {
+  memset(tx, 0, sizeof(*tx));
+  tx->nblocks = nblocks;
+  tx->nslots = nslots;
+  tx->holdoff_ns = holdoff_ns;
+  tx->rto_ns = rto_ns;
+  tx->rq_cap = nslots + 1;
+  tx->last_send = calloc(nslots, sizeof(uint64_t));
+  tx->tx_count = calloc(nslots, sizeof(uint32_t));
+  tx->queued = calloc(nslots, 1);
+  tx->rq = calloc(tx->rq_cap, sizeof(uint64_t));
+  return (tx->last_send && tx->tx_count && tx->queued && tx->rq) ? 0 : -1;
+}
+
+static inline void sr_tx_free(struct sr_tx *tx) {
+  free(tx->last_send); free(tx->tx_count); free(tx->queued); free(tx->rq);
+}
+
+static inline void sr_tx_queue(struct sr_tx *tx, uint64_t b) {
+  uint64_t s = b % tx->nslots;
+  if (tx->queued[s]) return;
+  tx->queued[s] = 1;
+  tx->rq[tx->rq_tail] = b;
+  tx->rq_tail = (tx->rq_tail + 1) % tx->rq_cap;
+}
+
+/* Next block to transmit (retransmissions first), or UINT64_MAX if the
+ * window is closed or everything was sent. */
+static inline uint64_t sr_tx_pick(struct sr_tx *tx) {
+  while (tx->rq_head != tx->rq_tail) {
+    uint64_t b = tx->rq[tx->rq_head];
+    tx->rq_head = (tx->rq_head + 1) % tx->rq_cap;
+    tx->queued[b % tx->nslots] = 0;
+    if (b >= tx->base) return b;          /* still missing */
+  }
+  if (tx->next < tx->nblocks && tx->next < tx->base + tx->nslots) {
+    uint64_t b = tx->next++;
+    uint64_t s = b % tx->nslots;
+    tx->tx_count[s] = 0;
+    tx->queued[s] = 0;
+    return b;
+  }
+  return UINT64_MAX;
+}
+
+/* Record a transmission of b at time now (also for simulated drops). */
+static inline void sr_tx_sent(struct sr_tx *tx, uint64_t b, uint64_t now) {
+  uint64_t s = b % tx->nslots;
+  if (tx->tx_count[s] == 0) tx->tx_new++; else tx->tx_retx++;
+  tx->tx_count[s]++;
+  tx->last_send[s] = now;
+}
+
+static inline void sr_tx_count_acked(struct sr_tx *tx, uint64_t from, uint64_t to) {
+  for (uint64_t b = from; b < to; b++) {
+    uint32_t c = tx->tx_count[b % tx->nslots];
+    tx->retx_hist[c >= 4 ? 3 : (c ? c - 1 : 0)]++;
+  }
+}
+
+/* Apply a status from the receiver. */
+static inline void sr_tx_on_status(struct sr_tx *tx, const struct sr_status *st, uint64_t now) {
+  if (st->magic != SR_STATUS_MAGIC || st->seq <= tx->last_seq) return;
+  tx->last_seq = st->seq;
+  tx->statuses++;
+  if (st->base > tx->base) {
+    sr_tx_count_acked(tx, tx->base, st->base);
+    tx->base = st->base;
+  }
+  if (st->highest > tx->highest) tx->highest = st->highest;
+  uint64_t span = st->highest > st->base ? st->highest - st->base : 0;
+  for (uint64_t i = 0; i < st->nwords; i++) {
+    uint64_t miss = ~st->bits[i];
+    if (i == st->nwords - 1 && (span & 63)) miss &= (1ull << (span & 63)) - 1;
+    while (miss) {
+      uint64_t b = st->base + 64 * i + (uint64_t)__builtin_ctzll(miss);
+      miss &= miss - 1;
+      if (b < tx->base || b >= tx->next) continue;
+      uint64_t s = b % tx->nslots;
+      if (!tx->queued[s] && now - tx->last_send[s] >= tx->holdoff_ns) {
+        sr_tx_queue(tx, b);
+        tx->nack_retx++;
+      }
+    }
+  }
+}
+
+/* Retransmission timeout for blocks the receiver has not reported on yet
+ * (at or above its highest). Blocks were first sent in order, so the scan
+ * stops at the first one that is still young and was sent only once. */
+static inline void sr_tx_rto_scan(struct sr_tx *tx, uint64_t now) {
+  uint64_t from = tx->highest > tx->base ? tx->highest : tx->base;
+  for (uint64_t b = from; b < tx->next; b++) {
+    uint64_t s = b % tx->nslots;
+    if (now - tx->last_send[s] >= tx->rto_ns) {
+      if (!tx->queued[s]) { sr_tx_queue(tx, b); tx->rto_retx++; }
+    } else if (tx->tx_count[s] <= 1) {
+      break;
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Simulated loss (sender side, before posting)                        */
+/* ------------------------------------------------------------------ */
+
+struct sr_loss {
+  double p;          /* target fraction of transmissions dropped */
+  uint32_t burst;    /* blocks per loss event */
+  uint32_t left;     /* blocks left in the current burst */
+  uint64_t state;    /* xorshift64* */
+  uint64_t dropped;
+};
+
+static inline void sr_loss_init(struct sr_loss *l, double p, uint32_t burst, uint64_t seed) {
+  memset(l, 0, sizeof(*l));
+  l->p = p;
+  l->burst = burst ? burst : 1;
+  l->state = seed ? seed : 0x9E3779B97F4A7C15ull;
+}
+
+static inline double sr_rand01(uint64_t *s) {
+  uint64_t x = *s;
+  x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+  *s = x;
+  return (double)((x * 0x2545F4914F6CDD1Dull) >> 11) / 9007199254740992.0;
+}
+
+/* Returns 1 if this transmission is dropped. */
+static inline int sr_loss_drop(struct sr_loss *l) {
+  if (l->p <= 0) return 0;
+  if (l->left) { l->left--; l->dropped++; return 1; }
+  if (sr_rand01(&l->state) < l->p / l->burst) {
+    l->left = l->burst - 1;
+    l->dropped++;
+    return 1;
+  }
+  return 0;
+}
+
+#endif /* UC_SR_CORE_H */

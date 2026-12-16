@@ -22,8 +22,20 @@ rdsend: $(OBJS)
 rdrecv: $(OBJS)
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $@.o $(LDFLAGS) $(LIBS)
 
+# UC-SR benchmark (phase 1): make bench; make bench-test runs the simulated-link test
+bench: bench/uc_sr_bw bench/uc_sr_test
+
+bench/uc_sr_bw: bench/uc_sr_bw.c bench/uc_sr_core.h
+	$(CC) -O2 -Wall -Werror -o $@ bench/uc_sr_bw.c -libverbs
+
+bench/uc_sr_test: bench/uc_sr_test.c bench/uc_sr_core.h
+	$(CC) -O2 -Wall -Werror -o $@ bench/uc_sr_test.c
+
+bench-test: bench/uc_sr_test
+	./bench/uc_sr_test
+
 clean:
-	$(RM) *.o *~ $(PROG)
+	$(RM) *.o *~ $(PROG) bench/uc_sr_bw bench/uc_sr_test
 
 install: $(PROG)
 	install -m 0755 $(PROG) rdcp rdpipe /usr/local/bin

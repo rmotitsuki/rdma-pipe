@@ -1,0 +1,644 @@
+/*
+ * uc_sr_bw - selective-repeat over UC benchmark (phase 1 of the UC-SR plan).
+ *
+ * Data: one UC queue pair, RDMA WRITE with immediate, one block per message.
+ * The immediate carries the block number. A block that loses any packet is
+ * dropped whole by the receiving NIC and simply produces no completion.
+ * Control: one RC queue pair; the receiver sends a status (base, highest and a
+ * bitmap of the blocks received in between) every interval and whenever a new
+ * gap appears; the sender retransmits only the missing blocks. See
+ * uc_sr_core.h for the state machine.
+ *
+ *   server (receiver):  uc_sr_bw [options]
+ *   client (sender):    uc_sr_bw [options] <server IPv4>
+ *
+ * The client chooses block size, window, total size and RTT; the server takes
+ * them from the client. Rate limiting is the port shaper (dcb maxrate) or -r.
+ */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <getopt.h>
+#include <infiniband/verbs.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "uc_sr_core.h"
+
+#define PARAMS_MAGIC 0x55435331u /* "UCS1" */
+#define SIG_EVERY 16             /* signal one send in SIG_EVERY */
+#define POST_BATCH 32
+#define SQ_DEPTH 2048
+#define RQ_DEPTH 8192
+#define CTRL_SEND_BUFS 8
+#define CTRL_RECV_BUFS 64
+
+struct params {
+  uint32_t magic;
+  uint32_t block;
+  uint64_t nslots;
+  uint64_t nblocks;
+  uint64_t rtt_us;
+  uint64_t status_us;
+  uint32_t verify;
+  uint32_t pad;
+};
+
+struct qp_info {
+  uint32_t uc_qpn, rc_qpn, uc_psn, rc_psn;
+  uint8_t gid[16];
+  uint64_t addr;
+  uint32_t rkey;
+  uint32_t pad;
+};
+
+struct opts {
+  const char *server, *dev;
+  int ib_port, gid_index, roce_version, tcp_port, verbose, verify;
+  uint64_t block, window, total;
+  double loss, rate_gbps, rtt_ms, status_ms;
+  uint32_t burst;
+  uint64_t seed;
+};
+
+static uint64_t now_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+
+static uint64_t parse_size(const char *s) {
+  char *end;
+  double v = strtod(s, &end);
+  switch (*end) {
+    case 'k': case 'K': v *= 1024; break;
+    case 'm': case 'M': v *= 1024 * 1024; break;
+    case 'g': case 'G': v *= 1024.0 * 1024 * 1024; break;
+    case 't': case 'T': v *= 1024.0 * 1024 * 1024 * 1024; break;
+  }
+  return (uint64_t)v;
+}
+
+static void die(const char *what) {
+  fprintf(stderr, "uc_sr_bw: %s: %s\n", what, errno ? strerror(errno) : "failed");
+  exit(1);
+}
+
+static int write_full(int fd, const void *buf, size_t n) {
+  const char *p = buf;
+  while (n) {
+    ssize_t r = write(fd, p, n);
+    if (r <= 0) { if (r < 0 && errno == EINTR) continue; return -1; }
+    p += r; n -= r;
+  }
+  return 0;
+}
+
+static int read_full(int fd, void *buf, size_t n) {
+  char *p = buf;
+  while (n) {
+    ssize_t r = read(fd, p, n);
+    if (r <= 0) { if (r < 0 && errno == EINTR) continue; return -1; }
+    p += r; n -= r;
+  }
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Device and GID                                                      */
+/* ------------------------------------------------------------------ */
+
+static int gid_type_matches(const char *dev, int port, int idx, int version) {
+  char path[256], buf[32] = {0};
+  snprintf(path, sizeof(path), "/sys/class/infiniband/%s/ports/%d/gid_attrs/types/%d", dev, port, idx);
+  FILE *f = fopen(path, "r");
+  if (!f) return 0;
+  if (!fgets(buf, sizeof(buf), f)) { fclose(f); return 0; }
+  fclose(f);
+  buf[strcspn(buf, "\n")] = 0;
+  return strcmp(buf, version == 1 ? "IB/RoCE v1" : "RoCE v2") == 0;
+}
+
+/* Open the device (by name, or the one owning a GID for local_ip) and pick the
+ * GID index (given, or the IPv4-mapped one for local_ip of the RoCE version). */
+static struct ibv_context *open_device(struct opts *o, uint32_t local_ip, int *gid_index) {
+  int n;
+  struct ibv_device **list = ibv_get_device_list(&n);
+  if (!list || n == 0) die("no RDMA devices");
+  for (int i = 0; i < n; i++) {
+    const char *name = ibv_get_device_name(list[i]);
+    if (o->dev && strcmp(o->dev, name)) continue;
+    struct ibv_context *ctx = ibv_open_device(list[i]);
+    if (!ctx) continue;
+    struct ibv_port_attr pa;
+    if (ibv_query_port(ctx, o->ib_port, &pa) || pa.state != IBV_PORT_ACTIVE) { ibv_close_device(ctx); continue; }
+    if (o->gid_index >= 0) { *gid_index = o->gid_index; ibv_free_device_list(list); return ctx; }
+    for (int g = 0; g < pa.gid_tbl_len; g++) {
+      union ibv_gid gid;
+      if (ibv_query_gid(ctx, o->ib_port, g, &gid)) continue;
+      if (gid.raw[10] != 0xff || gid.raw[11] != 0xff) continue;
+      uint32_t ip;
+      memcpy(&ip, &gid.raw[12], 4);
+      if (ip == local_ip && gid_type_matches(name, o->ib_port, g, o->roce_version)) {
+        *gid_index = g;
+        ibv_free_device_list(list);
+        return ctx;
+      }
+    }
+    ibv_close_device(ctx);
+  }
+  ibv_free_device_list(list);
+  fprintf(stderr, "uc_sr_bw: no active device/GID found (use -d and -x, or check -T)\n");
+  exit(1);
+}
+
+static uint8_t qp_timeout_for(double rtt_ms) {
+  uint8_t t = 14;
+  while (t < 30 && 4.096e-3 * (double)(1u << t) < 2 * rtt_ms) t++;
+  return t;
+}
+
+/* ------------------------------------------------------------------ */
+/* Connection                                                          */
+/* ------------------------------------------------------------------ */
+
+struct conn {
+  struct ibv_context *ctx;
+  struct ibv_pd *pd;
+  struct ibv_cq *dcq, *ccq;     /* data, control */
+  struct ibv_qp *uc, *rc;
+  struct ibv_mr *data_mr, *ctrl_mr;
+  char *data;                   /* nslots * block */
+  char *ctrl;                   /* control buffers */
+  size_t ctrl_buf;              /* size of one control buffer */
+  int gid_index, port;
+  enum ibv_mtu mtu;
+  union ibv_gid gid;
+  int sock;
+};
+
+static void *alloc_huge(size_t n) {
+  void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) die("mmap");
+  madvise(p, n, MADV_HUGEPAGE);
+  memset(p, 0, n);
+  return p;
+}
+
+static void setup(struct conn *c, struct opts *o, const struct params *p, int receiver) {
+  struct sockaddr_in la;
+  socklen_t ll = sizeof(la);
+  getsockname(c->sock, (struct sockaddr *)&la, &ll);
+  c->port = o->ib_port;
+  c->ctx = open_device(o, la.sin_addr.s_addr, &c->gid_index);
+  struct ibv_port_attr pa;
+  if (ibv_query_port(c->ctx, c->port, &pa)) die("ibv_query_port");
+  c->mtu = pa.active_mtu;
+  if (ibv_query_gid(c->ctx, c->port, c->gid_index, &c->gid)) die("ibv_query_gid");
+  c->pd = ibv_alloc_pd(c->ctx);
+  if (!c->pd) die("ibv_alloc_pd");
+
+  size_t dsize = p->nslots * p->block;
+  c->data = alloc_huge(dsize);
+  c->data_mr = ibv_reg_mr(c->pd, c->data, dsize,
+                          IBV_ACCESS_LOCAL_WRITE | (receiver ? IBV_ACCESS_REMOTE_WRITE : 0));
+  if (!c->data_mr) die("ibv_reg_mr data");
+
+  c->ctrl_buf = (sr_status_max(p->nslots) + 63) & ~(size_t)63;
+  int nbufs = receiver ? CTRL_SEND_BUFS : CTRL_RECV_BUFS;
+  c->ctrl = alloc_huge(c->ctrl_buf * nbufs);
+  c->ctrl_mr = ibv_reg_mr(c->pd, c->ctrl, c->ctrl_buf * nbufs, IBV_ACCESS_LOCAL_WRITE);
+  if (!c->ctrl_mr) die("ibv_reg_mr ctrl");
+
+  c->dcq = ibv_create_cq(c->ctx, receiver ? RQ_DEPTH : SQ_DEPTH, NULL, NULL, 0);
+  c->ccq = ibv_create_cq(c->ctx, 256, NULL, NULL, 0);
+  if (!c->dcq || !c->ccq) die("ibv_create_cq");
+
+  struct ibv_qp_init_attr ua = {
+    .send_cq = c->dcq, .recv_cq = c->dcq, .qp_type = IBV_QPT_UC,
+    .cap = { .max_send_wr = receiver ? 1 : SQ_DEPTH, .max_recv_wr = receiver ? RQ_DEPTH : 1,
+             .max_send_sge = 1, .max_recv_sge = 1 },
+  };
+  c->uc = ibv_create_qp(c->pd, &ua);
+  if (!c->uc) die("ibv_create_qp UC");
+  struct ibv_qp_init_attr ra = {
+    .send_cq = c->ccq, .recv_cq = c->ccq, .qp_type = IBV_QPT_RC,
+    .cap = { .max_send_wr = CTRL_SEND_BUFS * 2, .max_recv_wr = CTRL_RECV_BUFS,
+             .max_send_sge = 1, .max_recv_sge = 1 },
+  };
+  c->rc = ibv_create_qp(c->pd, &ra);
+  if (!c->rc) die("ibv_create_qp RC");
+}
+
+static void to_rts(struct conn *c, struct ibv_qp *qp, int rc, uint32_t rqpn, uint32_t rpsn,
+                   uint32_t lpsn, const uint8_t *rgid, uint8_t timeout) {
+  struct ibv_qp_attr a = { .qp_state = IBV_QPS_INIT, .pkey_index = 0, .port_num = c->port,
+                           .qp_access_flags = IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_LOCAL_WRITE };
+  if (ibv_modify_qp(qp, &a, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS))
+    die("modify INIT");
+  memset(&a, 0, sizeof(a));
+  a.qp_state = IBV_QPS_RTR;
+  a.path_mtu = c->mtu;
+  a.dest_qp_num = rqpn;
+  a.rq_psn = rpsn;
+  a.ah_attr.is_global = 1;
+  memcpy(a.ah_attr.grh.dgid.raw, rgid, 16);
+  a.ah_attr.grh.sgid_index = c->gid_index;
+  a.ah_attr.grh.hop_limit = 64;
+  a.ah_attr.port_num = c->port;
+  int mask = IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN;
+  if (rc) {
+    a.max_dest_rd_atomic = 1;
+    a.min_rnr_timer = 12;
+    mask |= IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER;
+  }
+  if (ibv_modify_qp(qp, &a, mask)) die("modify RTR");
+  memset(&a, 0, sizeof(a));
+  a.qp_state = IBV_QPS_RTS;
+  a.sq_psn = lpsn;
+  mask = IBV_QP_STATE | IBV_QP_SQ_PSN;
+  if (rc) {
+    a.timeout = timeout;
+    a.retry_cnt = 7;
+    a.rnr_retry = 7;
+    a.max_rd_atomic = 1;
+    mask |= IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_MAX_QP_RD_ATOMIC;
+  }
+  if (ibv_modify_qp(qp, &a, mask)) die("modify RTS");
+}
+
+static void connect_qps(struct conn *c, const struct params *p, struct qp_info *remote) {
+  struct qp_info l = {0};
+  srand48(getpid() ^ time(NULL));
+  l.uc_qpn = c->uc->qp_num;
+  l.rc_qpn = c->rc->qp_num;
+  l.uc_psn = lrand48() & 0xffffff;
+  l.rc_psn = lrand48() & 0xffffff;
+  memcpy(l.gid, c->gid.raw, 16);
+  l.addr = (uintptr_t)c->data;
+  l.rkey = c->data_mr->rkey;
+  if (write_full(c->sock, &l, sizeof(l)) || read_full(c->sock, remote, sizeof(*remote)))
+    die("QP info exchange");
+  uint8_t t = qp_timeout_for(p->rtt_us / 1000.0);
+  to_rts(c, c->uc, 0, remote->uc_qpn, remote->uc_psn, l.uc_psn, remote->gid, 0);
+  to_rts(c, c->rc, 1, remote->rc_qpn, remote->rc_psn, l.rc_psn, remote->gid, t);
+  char b = 1;
+  if (write_full(c->sock, &b, 1) || read_full(c->sock, &b, 1)) die("sync");
+}
+
+static double tcp_rtt_ms(int s) {
+  struct tcp_info ti;
+  socklen_t l = sizeof(ti);
+  if (getsockopt(s, IPPROTO_TCP, TCP_INFO, &ti, &l)) return -1;
+  return ti.tcpi_rtt / 1000.0;
+}
+
+static void print_cpu(const char *who, double secs) {
+  struct rusage ru;
+  getrusage(RUSAGE_SELF, &ru);
+  double u = ru.ru_utime.tv_sec + ru.ru_utime.tv_usec / 1e6;
+  double s = ru.ru_stime.tv_sec + ru.ru_stime.tv_usec / 1e6;
+  printf("%s CPU: user %.2f s, system %.2f s, %.0f%% of one core\n", who, u, s,
+         secs > 0 ? 100 * (u + s) / secs : 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* Receiver                                                            */
+/* ------------------------------------------------------------------ */
+
+static void post_recvs(struct conn *c, int n) {
+  struct ibv_recv_wr wr[64], *bad;
+  while (n > 0) {
+    int k = n > 64 ? 64 : n;
+    for (int i = 0; i < k; i++) {
+      memset(&wr[i], 0, sizeof(wr[i]));
+      wr[i].wr_id = 0;
+      wr[i].num_sge = 0;
+      wr[i].next = i + 1 < k ? &wr[i + 1] : NULL;
+    }
+    if (ibv_post_recv(c->uc, wr, &bad)) die("ibv_post_recv UC");
+    n -= k;
+  }
+}
+
+static int run_receiver(struct opts *o, int sock) {
+  struct params p;
+  if (read_full(sock, &p, sizeof(p)) || p.magic != PARAMS_MAGIC) die("bad parameters from client");
+  struct conn c = { .sock = sock };
+  setup(&c, o, &p, 1);
+  struct qp_info remote;
+  post_recvs(&c, RQ_DEPTH);
+  connect_qps(&c, &p, &remote);
+
+  struct sr_rx rx;
+  if (sr_rx_init(&rx, p.nblocks, p.nslots)) die("receiver state");
+  uint64_t interval = p.status_us * 1000, gap_min = 1000000;
+  uint64_t t0 = now_ns(), next_status = t0 + interval, last_gap = 0, next_report = t0 + 1000000000ull;
+  uint64_t last_bytes = 0, bad_data = 0;
+  int ctrl_inflight = 0, ctrl_next = 0, consumed = 0;
+  struct ibv_wc wc[64];
+
+  if (o->verbose)
+    printf("receiver: %lu blocks of %u B, window %lu slots (%.0f MiB), status every %.1f ms, RC timeout %u\n",
+           (unsigned long)p.nblocks, p.block, (unsigned long)p.nslots,
+           p.nslots * (double)p.block / (1 << 20), p.status_us / 1000.0, qp_timeout_for(p.rtt_us / 1000.0));
+
+  int done_sent = 0;
+  for (;;) {
+    int n = ibv_poll_cq(c.dcq, 64, wc);
+    if (n < 0) die("ibv_poll_cq data");
+    for (int i = 0; i < n; i++) {
+      if (wc[i].status != IBV_WC_SUCCESS) {
+        fprintf(stderr, "uc_sr_bw: data completion error %s\n", ibv_wc_status_str(wc[i].status));
+        exit(1);
+      }
+      uint64_t b = sr_rx_block_of(&rx, ntohl(wc[i].imm_data));
+      if (b != UINT64_MAX && p.verify) {
+        uint64_t got;
+        memcpy(&got, c.data + (b % p.nslots) * p.block, sizeof(got));
+        if (got != b) { bad_data++; continue; }   /* treat as not received */
+      }
+      sr_rx_on_block(&rx, b);
+    }
+    consumed += n;
+    if (consumed >= 256) { post_recvs(&c, consumed); consumed = 0; }
+
+    /* control send completions */
+    struct ibv_wc cw[8];
+    int cn = ibv_poll_cq(c.ccq, 8, cw);
+    for (int i = 0; i < cn; i++) {
+      if (cw[i].status != IBV_WC_SUCCESS) {
+        fprintf(stderr, "uc_sr_bw: control send error %s\n", ibv_wc_status_str(cw[i].status));
+        exit(1);
+      }
+      ctrl_inflight--;
+    }
+
+    uint64_t now = now_ns();
+    int finished = rx.base >= p.nblocks;
+    int gap = rx.new_gap && now - last_gap >= gap_min;
+    if ((now >= next_status || gap || (finished && !done_sent)) && ctrl_inflight < CTRL_SEND_BUFS) {
+      struct sr_status *st = (struct sr_status *)(c.ctrl + ctrl_next * c.ctrl_buf);
+      sr_rx_status(&rx, st);
+      struct ibv_sge sge = { .addr = (uintptr_t)st, .length = (uint32_t)sr_status_size(st),
+                             .lkey = c.ctrl_mr->lkey };
+      struct ibv_send_wr wr = { .sg_list = &sge, .num_sge = 1, .opcode = IBV_WR_SEND,
+                                .send_flags = IBV_SEND_SIGNALED }, *bad;
+      if (ibv_post_send(c.rc, &wr, &bad)) die("ibv_post_send status");
+      ctrl_inflight++;
+      ctrl_next = (ctrl_next + 1) % CTRL_SEND_BUFS;
+      if (gap) last_gap = now;
+      if (now >= next_status) next_status = now + interval;
+      if (finished) done_sent = 1;
+    }
+    if (done_sent && ctrl_inflight == 0) break;
+
+    if (o->verbose && now >= next_report) {
+      uint64_t bytes = rx.received * (uint64_t)p.block;
+      printf("rx %6.1f s: %7.2f Gb/s, %.2f GiB unique, holes span %lu blocks, dups %lu\n",
+             (now - t0) / 1e9, (bytes - last_bytes) * 8 / ((now - next_report + 1000000000ull) / 1e9) / 1e9,
+             bytes / 1073741824.0, (unsigned long)(rx.highest - rx.base), (unsigned long)rx.dups);
+      last_bytes = bytes;
+      next_report = now + 1000000000ull;
+    }
+  }
+  double secs = (now_ns() - t0) / 1e9;
+  double bytes = p.nblocks * (double)p.block;
+  printf("receiver: %.2f GiB in %.3f s = %.2f Gb/s goodput; duplicates %lu, stale %lu, bad data %lu\n",
+         bytes / 1073741824.0, secs, bytes * 8 / secs / 1e9, (unsigned long)rx.dups,
+         (unsigned long)rx.stale, (unsigned long)bad_data);
+  print_cpu("receiver", secs);
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Sender                                                              */
+/* ------------------------------------------------------------------ */
+
+static void post_ctrl_recv(struct conn *c, int i) {
+  struct ibv_sge sge = { .addr = (uintptr_t)(c->ctrl + i * c->ctrl_buf), .length = (uint32_t)c->ctrl_buf,
+                         .lkey = c->ctrl_mr->lkey };
+  struct ibv_recv_wr wr = { .wr_id = (uint64_t)i, .sg_list = &sge, .num_sge = 1 }, *bad;
+  if (ibv_post_recv(c->rc, &wr, &bad)) die("ibv_post_recv RC");
+}
+
+static int run_sender(struct opts *o, int sock) {
+  double rtt_ms = o->rtt_ms > 0 ? o->rtt_ms : tcp_rtt_ms(sock);
+  if (rtt_ms <= 0) rtt_ms = 1;
+  struct params p = { .magic = PARAMS_MAGIC, .block = (uint32_t)o->block, .verify = (uint32_t)o->verify };
+  p.nblocks = (o->total + o->block - 1) / o->block;
+  if (o->window) {
+    p.nslots = o->window / o->block;
+  } else {
+    /* default: 3 x BDP at the configured rate (or 100 Gb/s), at least 256 MiB */
+    double gbps = o->rate_gbps > 0 ? o->rate_gbps : 100;
+    double bytes = 3 * gbps * 1e9 / 8 * rtt_ms / 1e3;
+    if (bytes < 256.0 * (1 << 20)) bytes = 256.0 * (1 << 20);
+    p.nslots = (uint64_t)(bytes / o->block);
+  }
+  p.nslots = sr_round_slots(p.nslots);
+  if (p.nslots >= (1ull << 31)) { fprintf(stderr, "uc_sr_bw: window too large\n"); return 1; }
+  p.rtt_us = (uint64_t)(rtt_ms * 1000);
+  p.status_us = (uint64_t)(o->status_ms * 1000);
+  if (write_full(sock, &p, sizeof(p))) die("send parameters");
+
+  struct conn c = { .sock = sock };
+  setup(&c, o, &p, 0);
+  for (int i = 0; i < CTRL_RECV_BUFS; i++) post_ctrl_recv(&c, i);
+  struct qp_info remote;
+  connect_qps(&c, &p, &remote);
+
+  uint64_t rtt_ns = (uint64_t)(rtt_ms * 1e6), interval = p.status_us * 1000;
+  struct sr_tx tx;
+  if (sr_tx_init(&tx, p.nblocks, p.nslots, rtt_ns + rtt_ns / 20 + 1000000, 2 * rtt_ns + 4 * interval))
+    die("sender state");
+  struct sr_loss loss;
+  sr_loss_init(&loss, o->loss, o->burst, o->seed);
+
+  printf("sender: %.2f GiB in %lu blocks of %lu B; window %lu slots = %.0f MiB (%.1f x BDP at %.0f Gb/s); "
+         "RTT %.2f ms; status every %.1f ms; RC timeout %u; GID index %d; loss %.2g burst %u; rate %s\n",
+         p.nblocks * (double)p.block / 1073741824.0, (unsigned long)p.nblocks, (unsigned long)o->block,
+         (unsigned long)p.nslots, p.nslots * (double)p.block / (1 << 20),
+         p.nslots * (double)p.block / ((o->rate_gbps > 0 ? o->rate_gbps : 100) * 1e9 / 8 * rtt_ms / 1e3),
+         o->rate_gbps > 0 ? o->rate_gbps : 100, rtt_ms, o->status_ms, qp_timeout_for(rtt_ms),
+         c.gid_index, o->loss, o->burst, o->rate_gbps > 0 ? "limited by -r" : "port (dcb) or line rate");
+
+  struct ibv_send_wr wr[POST_BATCH], *bad;
+  struct ibv_sge sge[POST_BATCH];
+  struct ibv_wc wc[64];
+  uint64_t posted = 0, completed = 0, wire_bytes = 0;
+  double bytes_per_ns = o->rate_gbps > 0 ? o->rate_gbps / 8 : 0;
+  uint64_t t0 = now_ns(), next_rto = t0 + interval, next_report = t0 + 1000000000ull;
+  uint64_t last_acked = 0;
+
+  while (tx.base < p.nblocks) {
+    /* statuses */
+    int cn = ibv_poll_cq(c.ccq, 64, wc);
+    if (cn < 0) die("ibv_poll_cq control");
+    uint64_t now = now_ns();
+    for (int i = 0; i < cn; i++) {
+      if (wc[i].status != IBV_WC_SUCCESS) {
+        fprintf(stderr, "uc_sr_bw: control receive error %s\n", ibv_wc_status_str(wc[i].status));
+        exit(1);
+      }
+      int idx = (int)wc[i].wr_id;
+      sr_tx_on_status(&tx, (struct sr_status *)(c.ctrl + idx * c.ctrl_buf), now);
+      post_ctrl_recv(&c, idx);
+    }
+    /* send completions */
+    int n = ibv_poll_cq(c.dcq, 64, wc);
+    if (n < 0) die("ibv_poll_cq data");
+    for (int i = 0; i < n; i++) {
+      if (wc[i].status != IBV_WC_SUCCESS) {
+        fprintf(stderr, "uc_sr_bw: data send error %s\n", ibv_wc_status_str(wc[i].status));
+        exit(1);
+      }
+      completed += SIG_EVERY;
+    }
+    if (now >= next_rto) { sr_tx_rto_scan(&tx, now); next_rto = now + interval; }
+
+    /* post a batch */
+    int k = 0;
+    while (k < POST_BATCH && posted + k - completed < SQ_DEPTH - POST_BATCH) {
+      if (bytes_per_ns > 0 && wire_bytes + o->block > (now - t0) * bytes_per_ns + 64 * o->block) break;
+      uint64_t b = sr_tx_pick(&tx);
+      if (b == UINT64_MAX) break;
+      sr_tx_sent(&tx, b, now);
+      wire_bytes += o->block;
+      if (sr_loss_drop(&loss)) continue;
+      uint64_t slot = b % p.nslots;
+      char *src = c.data + slot * o->block;
+      memcpy(src, &b, sizeof(b));       /* block number in the first 8 bytes */
+      sge[k] = (struct ibv_sge){ .addr = (uintptr_t)src, .length = (uint32_t)o->block, .lkey = c.data_mr->lkey };
+      memset(&wr[k], 0, sizeof(wr[k]));
+      wr[k].sg_list = &sge[k];
+      wr[k].num_sge = 1;
+      wr[k].opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+      wr[k].imm_data = htonl((uint32_t)b);
+      wr[k].wr.rdma.remote_addr = remote.addr + slot * o->block;
+      wr[k].wr.rdma.rkey = remote.rkey;
+      if ((posted + k + 1) % SIG_EVERY == 0) wr[k].send_flags = IBV_SEND_SIGNALED;
+      wr[k].next = NULL;
+      if (k) wr[k - 1].next = &wr[k];
+      k++;
+    }
+    if (k) {
+      if (ibv_post_send(c.uc, wr, &bad)) die("ibv_post_send UC");
+      posted += k;
+    }
+
+    if (o->verbose && now >= next_report) {
+      double dt = (now - next_report + 1000000000ull) / 1e9;
+      printf("tx %6.1f s: goodput %7.2f Gb/s, acked %.2f GiB, in flight %lu blocks, retx %lu (nack %lu, rto %lu)\n",
+             (now - t0) / 1e9, (tx.base - last_acked) * (double)o->block * 8 / dt / 1e9,
+             tx.base * (double)o->block / 1073741824.0, (unsigned long)(tx.next - tx.base),
+             (unsigned long)tx.tx_retx, (unsigned long)tx.nack_retx, (unsigned long)tx.rto_retx);
+      last_acked = tx.base;
+      next_report = now + 1000000000ull;
+    }
+  }
+  double secs = (now_ns() - t0) / 1e9;
+  double bytes = p.nblocks * (double)o->block;
+  printf("sender: %.2f GiB in %.3f s = %.2f Gb/s goodput, %.2f Gb/s offered "
+         "(%lu new + %lu retransmitted blocks; %lu by NACK, %lu by timeout; %lu simulated drops)\n",
+         bytes / 1073741824.0, secs, bytes * 8 / secs / 1e9, wire_bytes * 8 / secs / 1e9,
+         (unsigned long)tx.tx_new, (unsigned long)tx.tx_retx, (unsigned long)tx.nack_retx,
+         (unsigned long)tx.rto_retx, (unsigned long)loss.dropped);
+  printf("sender: blocks delivered after 1/2/3/4+ transmissions: %lu / %lu / %lu / %lu; statuses %lu\n",
+         (unsigned long)tx.retx_hist[0], (unsigned long)tx.retx_hist[1], (unsigned long)tx.retx_hist[2],
+         (unsigned long)tx.retx_hist[3], (unsigned long)tx.statuses);
+  print_cpu("sender", secs);
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+
+static void usage(void) {
+  fprintf(stderr,
+    "usage: uc_sr_bw [options]               receiver (server)\n"
+    "       uc_sr_bw [options] <server IPv4>  sender (client)\n"
+    "  -p PORT    TCP port for setup (18600)\n"
+    "  -d DEV     RDMA device (default: the one with a GID for the local IP)\n"
+    "  -i PORT    device port (1)\n"
+    "  -x INDEX   GID index (default: IPv4 GID of the local IP, type from -T)\n"
+    "  -T 1|2     RoCE version for the automatic GID (2)\n"
+    " sender only:\n"
+    "  -b SIZE    block size (16K)\n"
+    "  -w SIZE    window (default 3 x BDP at -r, or at 100 Gb/s; at least 256M)\n"
+    "  -s SIZE    total to transfer (10G)\n"
+    "  -r GBPS    software rate limit (default none: use dcb maxrate on the port)\n"
+    "  -R MS      RTT (default: measured on the TCP setup connection)\n"
+    "  -I MS      status interval (5)\n"
+    "  -l P       simulated loss: fraction of transmissions dropped before posting (0)\n"
+    "  -B N       simulated loss burst length in blocks (1)\n"
+    "  -S SEED    loss random seed\n"
+    "  -n         do not verify block numbers in the data\n"
+    "  -v         progress every second\n");
+  exit(2);
+}
+
+int main(int argc, char **argv) {
+  struct opts o = { .ib_port = 1, .gid_index = -1, .roce_version = 2, .tcp_port = 18600, .verify = 1,
+                    .block = 16384, .total = 10ull << 30, .status_ms = 5, .burst = 1 };
+  int ch;
+  while ((ch = getopt(argc, argv, "p:d:i:x:T:b:w:s:r:R:I:l:B:S:nvh")) != -1) {
+    switch (ch) {
+      case 'p': o.tcp_port = atoi(optarg); break;
+      case 'd': o.dev = optarg; break;
+      case 'i': o.ib_port = atoi(optarg); break;
+      case 'x': o.gid_index = atoi(optarg); break;
+      case 'T': o.roce_version = atoi(optarg); break;
+      case 'b': o.block = parse_size(optarg); break;
+      case 'w': o.window = parse_size(optarg); break;
+      case 's': o.total = parse_size(optarg); break;
+      case 'r': o.rate_gbps = atof(optarg); break;
+      case 'R': o.rtt_ms = atof(optarg); break;
+      case 'I': o.status_ms = atof(optarg); break;
+      case 'l': o.loss = atof(optarg); break;
+      case 'B': o.burst = (uint32_t)atoi(optarg); break;
+      case 'S': o.seed = strtoull(optarg, NULL, 0); break;
+      case 'n': o.verify = 0; break;
+      case 'v': o.verbose = 1; break;
+      default: usage();
+    }
+  }
+  if (optind < argc) o.server = argv[optind];
+  if (o.block < 64 || o.block > (1u << 30) || o.status_ms <= 0 || o.loss < 0 || o.loss >= 1 ||
+      (o.roce_version != 1 && o.roce_version != 2))
+    usage();
+  if (!o.seed) o.seed = (uint64_t)time(NULL) * 2654435761u;
+
+  int sock;
+  if (o.server) {
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(o.tcp_port) };
+    if (inet_pton(AF_INET, o.server, &a.sin_addr) != 1) { fprintf(stderr, "uc_sr_bw: need an IPv4 address\n"); return 2; }
+    int tries = 0;
+    for (;;) {
+      sock = socket(AF_INET, SOCK_STREAM, 0);
+      if (connect(sock, (struct sockaddr *)&a, sizeof(a)) == 0) break;
+      close(sock);
+      if (++tries >= 300) die("connect");
+      usleep(10000);
+    }
+    return run_sender(&o, sock);
+  }
+  int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+  setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(o.tcp_port), .sin_addr.s_addr = INADDR_ANY };
+  if (bind(ls, (struct sockaddr *)&a, sizeof(a)) || listen(ls, 1)) die("listen");
+  printf("receiver: waiting on TCP port %d\n", o.tcp_port);
+  fflush(stdout);
+  sock = accept(ls, NULL, NULL);
+  if (sock < 0) die("accept");
+  close(ls);
+  return run_receiver(&o, sock);
+}
