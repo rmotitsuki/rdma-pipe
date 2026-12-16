@@ -93,6 +93,12 @@ static void die(const char *what) {
   exit(1);
 }
 
+/* verbs post and modify calls return the error instead of setting errno */
+static void die_rc(const char *what, int rc) {
+  fprintf(stderr, "uc_sr_bw: %s: %s (%d)\n", what, strerror(rc), rc);
+  exit(1);
+}
+
 static int write_full(int fd, const void *buf, size_t n) {
   const char *p = buf;
   while (n) {
@@ -186,6 +192,8 @@ struct conn {
   int sock;
 };
 
+static void to_init(struct conn *c, struct ibv_qp *qp);
+
 static void *alloc_huge(size_t n) {
   void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (p == MAP_FAILED) die("mmap");
@@ -237,14 +245,23 @@ static void setup(struct conn *c, struct opts *o, const struct params *p, int re
   };
   c->rc = ibv_create_qp(c->pd, &ra);
   if (!c->rc) die("ibv_create_qp RC");
+  to_init(c, c->uc);
+  to_init(c, c->rc);
 }
 
-static void to_rts(struct conn *c, struct ibv_qp *qp, int rc, uint32_t rqpn, uint32_t rpsn,
-                   uint32_t lpsn, const uint8_t *rgid, uint8_t timeout) {
+/* RESET -> INIT. Receive buffers can be posted only from INIT on. */
+static void to_init(struct conn *c, struct ibv_qp *qp) {
   struct ibv_qp_attr a = { .qp_state = IBV_QPS_INIT, .pkey_index = 0, .port_num = c->port,
                            .qp_access_flags = IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_LOCAL_WRITE };
-  if (ibv_modify_qp(qp, &a, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS))
-    die("modify INIT");
+  int rc = ibv_modify_qp(qp, &a, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+  if (rc) die_rc("modify INIT", rc);
+}
+
+/* INIT -> RTR -> RTS */
+static void to_rts(struct conn *c, struct ibv_qp *qp, int rc, uint32_t rqpn, uint32_t rpsn,
+                   uint32_t lpsn, const uint8_t *rgid, uint8_t timeout) {
+  struct ibv_qp_attr a;
+  int ret;
   memset(&a, 0, sizeof(a));
   a.qp_state = IBV_QPS_RTR;
   a.path_mtu = c->mtu;
@@ -261,7 +278,7 @@ static void to_rts(struct conn *c, struct ibv_qp *qp, int rc, uint32_t rqpn, uin
     a.min_rnr_timer = 12;
     mask |= IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER;
   }
-  if (ibv_modify_qp(qp, &a, mask)) die("modify RTR");
+  if ((ret = ibv_modify_qp(qp, &a, mask))) die_rc("modify RTR", ret);
   memset(&a, 0, sizeof(a));
   a.qp_state = IBV_QPS_RTS;
   a.sq_psn = lpsn;
@@ -273,7 +290,7 @@ static void to_rts(struct conn *c, struct ibv_qp *qp, int rc, uint32_t rqpn, uin
     a.max_rd_atomic = 1;
     mask |= IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_MAX_QP_RD_ATOMIC;
   }
-  if (ibv_modify_qp(qp, &a, mask)) die("modify RTS");
+  if ((ret = ibv_modify_qp(qp, &a, mask))) die_rc("modify RTS", ret);
 }
 
 static void connect_qps(struct conn *c, const struct params *p, struct qp_info *remote) {
@@ -333,7 +350,7 @@ static void post_recvs(struct conn *c, int n) {
       wr[i].num_sge = 0;
       wr[i].next = i + 1 < k ? &wr[i + 1] : NULL;
     }
-    if (ibv_post_recv(c->uc, wr, &bad)) die("ibv_post_recv UC");
+    { int prc = ibv_post_recv(c->uc, wr, &bad); if (prc) die_rc("ibv_post_recv UC", prc); }
     n -= k;
   }
 }
@@ -403,7 +420,7 @@ static int run_receiver(struct opts *o, int sock) {
                              .lkey = c.ctrl_mr->lkey };
       struct ibv_send_wr wr = { .sg_list = &sge, .num_sge = 1, .opcode = IBV_WR_SEND,
                                 .send_flags = IBV_SEND_SIGNALED }, *bad;
-      if (ibv_post_send(c.rc, &wr, &bad)) die("ibv_post_send status");
+      { int prc = ibv_post_send(c.rc, &wr, &bad); if (prc) die_rc("ibv_post_send status", prc); }
       ctrl_inflight++;
       ctrl_next = (ctrl_next + 1) % CTRL_SEND_BUFS;
       if (gap) last_gap = now;
@@ -451,7 +468,7 @@ static void post_ctrl_recv(struct conn *c, int i) {
   struct ibv_sge sge = { .addr = (uintptr_t)(c->ctrl + i * c->ctrl_buf), .length = (uint32_t)c->ctrl_buf,
                          .lkey = c->ctrl_mr->lkey };
   struct ibv_recv_wr wr = { .wr_id = (uint64_t)i, .sg_list = &sge, .num_sge = 1 }, *bad;
-  if (ibv_post_recv(c->rc, &wr, &bad)) die("ibv_post_recv RC");
+  { int prc = ibv_post_recv(c->rc, &wr, &bad); if (prc) die_rc("ibv_post_recv RC", prc); }
 }
 
 static int run_sender(struct opts *o, int sock) {
@@ -558,7 +575,7 @@ static int run_sender(struct opts *o, int sock) {
       k++;
     }
     if (k) {
-      if (ibv_post_send(c.uc, wr, &bad)) die("ibv_post_send UC");
+      { int prc = ibv_post_send(c.uc, wr, &bad); if (prc) die_rc("ibv_post_send UC", prc); }
       posted += k;
     }
 
