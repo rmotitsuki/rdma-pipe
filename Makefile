@@ -26,7 +26,7 @@ rdrecv: $(OBJS)
 bench: bench/uc_sr_bw bench/uc_sr_test
 
 bench/uc_sr_bw: bench/uc_sr_bw.c uc_sr_core.h
-	$(CC) -O2 -Wall -Werror -o $@ bench/uc_sr_bw.c -libverbs
+	$(CC) -O2 -Wall -Werror -o $@ bench/uc_sr_bw.c -libverbs -pthread
 
 bench/uc_sr_test: bench/uc_sr_test.c uc_sr_core.h
 	$(CC) -O2 -Wall -Werror -o $@ bench/uc_sr_test.c

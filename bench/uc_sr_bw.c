@@ -29,6 +29,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -190,17 +191,51 @@ struct conn {
   int gid_index, port;
   enum ibv_mtu mtu;
   int rq_depth;                 /* receive WRs on the UC QP (receiver) */
+  double populate_s, register_s; /* setup timing */
   union ibv_gid gid;
   int sock;
 };
 
 static void to_init(struct conn *c, struct ibv_qp *qp);
 
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23
+#endif
+
+/*
+ * Buffers are populated by several threads before ibv_reg_mr, so that the
+ * registration only pins pages that already exist. One thread (a memset, or
+ * the page faults inside ibv_reg_mr) took seconds for the 6-8 GiB windows of
+ * the 233 ms international loop; it is the bulk of the setup time.
+ */
+#define POPULATE_THREADS 8
+struct populate_arg { char *p; size_t n; };
+
+static void *populate_worker(void *arg) {
+  struct populate_arg *a = arg;
+  if (madvise(a->p, a->n, MADV_POPULATE_WRITE) != 0)   /* kernels before 5.14: touch */
+    for (size_t off = 0; off < a->n; off += 4096) a->p[off] = 0;
+  return NULL;
+}
+
 static void *alloc_huge(size_t n) {
   void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (p == MAP_FAILED) die("mmap");
   madvise(p, n, MADV_HUGEPAGE);
-  memset(p, 0, n);
+  if (n < (64u << 20)) {                 /* small: not worth threads */
+    memset(p, 0, n);
+    return p;
+  }
+  pthread_t th[POPULATE_THREADS];
+  struct populate_arg a[POPULATE_THREADS];
+  size_t part = ((n / POPULATE_THREADS) + (2u << 20) - 1) & ~(size_t)((2u << 20) - 1);  /* 2 MiB aligned */
+  int nt = 0;
+  for (size_t off = 0; off < n && nt < POPULATE_THREADS; off += part, nt++) {
+    a[nt].p = (char *)p + off;
+    a[nt].n = n - off < part ? n - off : part;
+    if (pthread_create(&th[nt], NULL, populate_worker, &a[nt])) { populate_worker(&a[nt]); th[nt] = 0; }
+  }
+  for (int i = 0; i < nt; i++) if (th[i]) pthread_join(th[i], NULL);
   return p;
 }
 
@@ -218,10 +253,14 @@ static void setup(struct conn *c, struct opts *o, const struct params *p, int re
   if (!c->pd) die("ibv_alloc_pd");
 
   size_t dsize = p->nslots * p->block;
+  uint64_t ta = now_ns();
   c->data = alloc_huge(dsize);
+  uint64_t tb = now_ns();
   c->data_mr = ibv_reg_mr(c->pd, c->data, dsize,
                           IBV_ACCESS_LOCAL_WRITE | (receiver ? IBV_ACCESS_REMOTE_WRITE : 0));
   if (!c->data_mr) die("ibv_reg_mr data");
+  c->populate_s = (tb - ta) / 1e9;
+  c->register_s = (now_ns() - tb) / 1e9;
 
   c->ctrl_buf = (sr_status_max(p->nslots) + 63) & ~(size_t)63;
   int nbufs = receiver ? CTRL_SEND_BUFS : CTRL_RECV_BUFS;
@@ -364,10 +403,15 @@ static int run_receiver(struct opts *o, int sock) {
   struct params p;
   if (read_full(sock, &p, sizeof(p)) || p.magic != PARAMS_MAGIC) die("bad parameters from client");
   struct conn c = { .sock = sock };
+  uint64_t ts0 = now_ns();
   setup(&c, o, &p, 1);
   struct qp_info remote;
   post_recvs(&c, c.rq_depth);
+  uint64_t ts1 = now_ns();
   connect_qps(&c, &p, &remote);
+  printf("receiver: setup %.2f s: window %.0f MiB populated in %.2f s (%d threads), registered in %.2f s; "
+         "QP handshake %.2f s\n", (now_ns() - ts0) / 1e9, (double)p.nslots * p.block / (1 << 20),
+         c.populate_s, POPULATE_THREADS, c.register_s, (now_ns() - ts1) / 1e9);
 
   struct sr_rx rx;
   if (sr_rx_init(&rx, p.nblocks, p.nslots)) die("receiver state");
@@ -524,10 +568,16 @@ static int run_sender(struct opts *o, int sock) {
   if (write_full(sock, &p, sizeof(p))) die("send parameters");
 
   struct conn c = { .sock = sock };
+  uint64_t ts0 = now_ns();
   setup(&c, o, &p, 0);
   for (int i = 0; i < CTRL_RECV_BUFS; i++) post_ctrl_recv(&c, i);
   struct qp_info remote;
+  uint64_t ts1 = now_ns();
   connect_qps(&c, &p, &remote);
+  printf("sender: setup %.2f s: window %.0f MiB populated in %.2f s (%d threads), registered in %.2f s; "
+         "QP handshake %.2f s (waits for the receiver's setup)\n", (now_ns() - ts0) / 1e9,
+         (double)p.nslots * p.block / (1 << 20), c.populate_s, POPULATE_THREADS, c.register_s,
+         (now_ns() - ts1) / 1e9);
 
   uint64_t rtt_ns = (uint64_t)(rtt_ms * 1e6), interval = p.status_us * 1000;
   struct sr_tx tx;

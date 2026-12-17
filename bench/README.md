@@ -206,6 +206,17 @@ With no buffer the controller holds slightly above the capacity, losing 1–2%
   seeds) that hangs without the fix and a stall detector.
 - `reordered` stayed 0 in every lab run.
 
+## Setup time
+
+Both sides allocate and register the whole window before the first block.
+With the 6-8 GiB windows of the 233 ms international loop this took a few
+seconds (one thread touching every page); the window is now populated by 8
+threads (`MADV_POPULATE_WRITE`) before `ibv_reg_mr`, and both sides print
+`setup ...: populated in, registered in, QP handshake` (the sender's handshake
+time includes waiting for the receiver's setup). The rate itself starts at the
+ceiling (`-r`); the first second's goodput is lower only because
+acknowledgements take one RTT to come back.
+
 ## Phase 2: rdsend / rdrecv
 
 `RDMA_TRANSPORT=uc-sr` on the sender (see the main README). File data cannot
