@@ -218,6 +218,18 @@ static void *populate_worker(void *arg) {
   return NULL;
 }
 
+/* MemAvailable from /proc/meminfo, in bytes (0 if unknown). */
+static uint64_t mem_available(void) {
+  FILE *f = fopen("/proc/meminfo", "r");
+  char line[256];
+  uint64_t kb = 0;
+  if (!f) return 0;
+  while (fgets(line, sizeof(line), f))
+    if (sscanf(line, "MemAvailable: %lu kB", &kb) == 1) break;
+  fclose(f);
+  return kb * 1024;
+}
+
 static void *alloc_huge(size_t n) {
   void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (p == MAP_FAILED) die("mmap");
@@ -253,6 +265,16 @@ static void setup(struct conn *c, struct opts *o, const struct params *p, int re
   if (!c->pd) die("ibv_alloc_pd");
 
   size_t dsize = p->nslots * p->block;
+  /* A window larger than the free memory gets the process killed by the OOM
+   * killer halfway through populating it; say so instead. With numactl -m
+   * the limit is the free memory of that NUMA node, which can be less. */
+  uint64_t avail = mem_available();
+  if (avail && dsize > avail / 10 * 9) {
+    fprintf(stderr, "uc_sr_bw: the window needs %.1f GiB but only %.1f GiB of memory is available "
+            "(tmpfs files count as used: check /dev/shm); use a smaller -w on the sender\n",
+            dsize / 1073741824.0, avail / 1073741824.0);
+    exit(1);
+  }
   uint64_t ta = now_ns();
   c->data = alloc_huge(dsize);
   uint64_t tb = now_ns();
