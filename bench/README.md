@@ -57,12 +57,30 @@ handling moves to software, where it can be selective.
   by more than 30% per epoch. Loss below 0.5%: the rate grows by 1% of the
   ceiling per RTT, doubling every clean RTT up to 10% per RTT, so it comes
   back quickly after production traffic leaves. In between: hold. The
-  ceiling and starting point are `-r` (100 Gb/s without it). Random loss
-  that is not congestion also cuts the rate when it is above 2%. Queueing
-  delay (the delay column above the lowest seen) is an earlier signal where
-  the path has a buffer: above 30 ms the rate drops to 2% below what got
-  through (at most 5% per epoch), above
-  10 ms it holds. On the SC circuit's class (no buffer) it stays at zero.
+  ceiling is `-r` (100 Gb/s without it). Random loss that is not congestion
+  also cuts the rate when it is above 2%. Epochs sent at less than half the
+  rate (window full, end of the transfer) are not judged on loss.
+- **Start-up and queue drain (after the 2026-12-17 loop A/B):** on the
+  233 ms loop, starting at 100 Gb/s into the 78 Gb/s shaper cost 20% of the
+  blocks and 40% of the throughput against starting at 80 (three alternated
+  runs each); the measured delay reached 460-550 ms (a queue of 230-320 ms)
+  and loss came in waves at the same points in every run. The rate now
+  starts at 70% of the ceiling (`-G` to change it) and grows 25% per RTT
+  until the first epoch with a queue above 10 ms or more than 5% loss.
+  Queueing delay (the delay column above the lowest seen) above 30 ms
+  drains the queue: the target is what got through, measured on the
+  receiver's clock (the send duration stretched by how much the delay grew
+  during the epoch), minus 2%; the rate goes to target x (1 - queue / RTT),
+  at least half of it, for about one RTT, then back to target. (Before: 2%
+  below what got through, at most 5% per RTT, which took ~5 s to empty a
+  250 ms queue.) Above 10 ms it holds. On the SC circuit's class (no
+  buffer) it stays at zero.
+- **Tail probe:** a block lost among the last ones sent has no later arrival
+  to reveal it, and the timeout waits 2 RTT + 4 intervals. Once the newest
+  transmission is older than the current path delay plus 3 status intervals
+  and arrivals have stopped for 3 intervals, everything sent after the
+  newest arrival is resent. Simulated, 28 GiB on the loop with the last 8
+  blocks lost: 3.45 s instead of 3.92 s.
 
 The state machine and the rate control are in `uc_sr_core.h`, with no verbs,
 so `uc_sr_test` can run them over a simulated path (rate, delay, loss, a
@@ -178,17 +196,23 @@ RTT: a window of 4 × BDP or more absorbs them.
 
 ## Simulated rate control (`uc_sr_test`, 90 Gb/s offered into an 80 Gb/s shaper)
 
-| Path | Fixed 90 | `-A` |
+| Path | Fixed 90 | `-A` (start-up + drain, 2026-12-17) |
 |---|---|---|
-| SC circuit: 146 ms, no buffer, 40 GiB | 53.3 Gb/s, 10.9% loss | **76.0 Gb/s** (96.6% of 80), 1.9% loss, settles at 81 |
-| Same, capacity 80 → 50 for 3 s → 80, 80 GiB | — | 65.0 Gb/s (92% of the 70.8 possible), 2.6% loss |
-| No shaper, 1% random loss, 40 GiB | — | holds at 90 (loss between the thresholds) |
-| Lab: 0.11 ms, 100 ms queue, 2 GiB window | 80.0 Gb/s, 2.3% loss | 79.8 Gb/s, no loss (delay guard) |
+| SC circuit: 146 ms, no buffer, 40 GiB | 54.4 Gb/s, 10.9% loss | **74.8 Gb/s** (95.0% of 80), 1.5% loss (starting at the ceiling: 78.0, 99.2%) |
+| Same, capacity 80 → 50 for 3 s → 80, 80 GiB | — | 67.6 Gb/s (85.2%), 2.8% loss |
+| No shaper, 1% random loss, 40 GiB | — | ramps to 90 and holds (loss between the thresholds) |
+| Lab: 0.11 ms, 100 ms queue, 2 GiB window | 80.0 Gb/s, 2.3% loss | 79.2 Gb/s, no loss (25 drains) |
+| Loop: 233 ms, 78 Gb/s shaper, 28 GiB, start at 100, 100 / 250 ms queue | — | 75.4 / 75.4 Gb/s (before the drain: 74.4 / 70.7, 3.6 / 5.6% loss) |
+
+The start-up costs about 0.1–0.2 s against starting at the bottleneck (the
+circuit row); it is there because starting 28% above the loop's shaper cost
+40% on the real path, which the simulator does not reproduce (it shows ~5%).
 
 Quarter-RTT epochs against one epoch per RTT, with a
 production-traffic model (the capacity left for us drops from 80 to 30-60
 Gb/s for 0.3-1.5 s, on average every 3 s; 233 ms; 5 seeds): no buffer 81.9%
-→ 87.6% of the capacity left, 100 ms queue 84.2% → 89.2%. An oracle that
+→ 87.6% of the capacity left, 100 ms queue 84.2% → 89.2% (with the start-up
+and drain: 87.2% and 87.0%). An oracle that
 knows the capacity one RTT late gets 95.4%; a fixed rate of 85 (no rate
 control) 78.7%, losing 14.7% of what it sends.
 

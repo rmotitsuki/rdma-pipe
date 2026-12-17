@@ -205,16 +205,20 @@ struct sr_tx {
   /* loss measurement for rate control: epochs of transmission numbers
    * [lo, hi), several in flight (the oldest is ep_first) */
 #define SR_EPOCHS 32
-  struct { uint64_t lo, hi, lost, t_open, t_close; } ep[SR_EPOCHS];
+  struct { uint64_t lo, hi, lost, t_open, t_close, d_lo, d_hi; } ep[SR_EPOCHS];
+  /* d_lo, d_hi: path delay seen when the epoch's first / last transmission
+   * (or a later one) arrived; their difference is how much the queue grew
+   * while the epoch was sent (0 = not seen yet) */
   uint64_t ep_first, ep_next;   /* epochs ep_first .. ep_next-1 are open or awaiting a verdict */
   uint32_t *tx_count;   /* per slot */
   uint8_t *queued;      /* per slot: in the retransmit queue */
   uint64_t *rq;         /* retransmit queue (ring of block numbers) */
   uint64_t rq_cap, rq_head, rq_tail;
   uint64_t rto_ns;      /* timeout for blocks the receiver has not reported */
+  uint64_t probe_txseq; /* newest transmission when the last tail probe fired */
   uint64_t last_status_ns; /* when the latest status arrived */
   /* stats */
-  uint64_t tx_new, tx_retx, nack_retx, rto_retx, statuses;
+  uint64_t tx_new, tx_retx, nack_retx, rto_retx, probe_retx, statuses;
   uint64_t retx_hist[4]; /* blocks acked after 1, 2, 3, 4+ transmissions */
   uint64_t rq_overflow;  /* retransmissions that found the queue full (must stay 0) */
 };
@@ -326,6 +330,12 @@ static inline void sr_tx_on_status(struct sr_tx *tx, const struct sr_status *st,
     tx->delay_ns = now - tx->txsend[txs & tx->txmask];
     if (tx->delay_ns < tx->delay_min_ns) tx->delay_min_ns = tx->delay_ns;
     if (tx->delay_ns > tx->delay_max_ns) tx->delay_max_ns = tx->delay_ns;
+    for (uint64_t e = tx->ep_first; e < tx->ep_next; e++) {
+      unsigned i = e % SR_EPOCHS;
+      if (!tx->ep[i].d_lo && txs >= tx->ep[i].lo) tx->ep[i].d_lo = tx->delay_ns;
+      if (!tx->ep[i].d_hi && tx->ep[i].hi != UINT64_MAX && txs + 1 >= tx->ep[i].hi)
+        tx->ep[i].d_hi = tx->delay_ns;
+    }
   }
   if (txs > tx->seen_txseq) { tx->seen_txseq = txs; tx->seen_moved_ns = now; }
   uint64_t span = st->highest > st->base ? st->highest - st->base : 0;
@@ -386,62 +396,111 @@ static inline void sr_tx_rto_scan(struct sr_tx *tx, uint64_t now) {
   tx->seen_moved_ns = now;
 }
 
+/* Tail probe. The timeout above waits 2 RTT + 4 intervals so that writes
+ * still queued in the path are not resent; at the end of the transfer (or
+ * with the window full) that wait is most of the cost of a lost last block
+ * (0.7 s of a 4.5 s transfer on the 233 ms loop). Once the sender has sent
+ * nothing for the current path delay plus `slack` (a few status intervals)
+ * and arrivals have stopped for `slack`, the writes sent after the newest
+ * arrival should have arrived: they are resent at once, one time per newest
+ * transmission (a probe that is lost itself is probed again). */
+static inline void sr_tx_tail_probe(struct sr_tx *tx, uint64_t now, uint64_t slack_ns) {
+  if (tx->txseq == tx->seen_txseq || tx->probe_txseq == tx->txseq) return;
+  if (tx->rq_head != tx->rq_tail) return;                      /* still resending */
+  uint64_t wait = (tx->delay_ns ? tx->delay_ns : tx->rto_ns / 2) + slack_ns;
+  if (now - tx->txsend[tx->txseq & tx->txmask] < wait || now - tx->seen_moved_ns < slack_ns) return;
+  if (now - tx->last_status_ns > tx->rto_ns) return;           /* no statuses: not a tail loss */
+  tx->probe_txseq = tx->txseq;
+  for (uint64_t b = tx->base; b < tx->next; b++) {
+    uint64_t s = b % tx->nslots;
+    if (tx->last_txseq[s] > tx->seen_txseq && !tx->queued[s]) {
+      sr_tx_note_loss(tx, tx->last_txseq[s]);
+      sr_tx_queue(tx, b);
+      tx->probe_retx++;
+    }
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* Rate control                                                        */
 /* ------------------------------------------------------------------ */
 /*
- * AIMD on the sender's own loss rate. The path gives no other signal: the
- * low-priority class has no buffer and no ECN, so above its share the router
- * just drops our packets.
+ * AIMD on the sender's own loss rate, with a start-up ramp and a queue drain.
+ * On the SC circuit the low-priority class has no buffer and no ECN: above
+ * its share the router just drops our packets. On the lab / loop paths an
+ * 80G shaper queues first (we measured up to ~300 ms of queue on the loop).
  *
  * Time is cut into epochs of a quarter of epoch_ns (epoch_ns is about one
  * RTT, at least a few status intervals), back to back, several in flight.
  * An epoch is the range of transmission numbers sent during it. Once the
  * receiver has seen a transmission sent after the epoch, every loss in it is
- * known (sr_tx_note_loss), and the epoch is judged:
- *   loss > hi   decrease to the rate that got through in the epoch,
- *               (sent - lost) / duration, minus a small margin: offering 90
- *               into 80 loses 11% and lands at ~78 in one step; never by
- *               more than 30% per epoch (a short burst of production traffic,
- *               or an epoch where the window held the sender back, can make
- *               one epoch's delivered rate very low);
- *   loss < lo   increase by a quarter of step_gbps (1% of the ceiling per
+ * known (sr_tx_note_loss), and the epoch is judged.
+ *
+ * Start-up: the rate starts at start_frac of the ceiling (the ceiling is
+ * usually the interface speed, not the bottleneck: starting there on the
+ * loop, 100 into a 78 Gb/s shaper, filled a ~300 ms queue and cost 20% of
+ * all blocks and 40% of the throughput against starting at 80) and grows by
+ * 25% per RTT while epochs show no queue and at most 5% of loss (random
+ * loss must not end it), so it overshoots the bottleneck by at most ~25% for
+ * about one RTT. The first epoch with a queue or more loss ends it.
+ *
+ * Then, per epoch:
+ *   queue > q_hi (30 ms, delay above the lowest seen; with or without loss):
+ *               drain. The bottleneck is saturated, so what got through is
+ *               its rate; target = that, measured on the receiver's clock
+ *               (the epoch's send duration stretched by how much the queue
+ *               grew while it was sent, d_hi - d_lo), minus a 2% margin.
+ *               Send at target * (1 - queue / epoch_ns), at least half of
+ *               target, for as long as it takes to empty the queue (about one
+ *               RTT), then return to target. Cutting 5% per RTT, as before,
+ *               took ~5 s to empty a 250 ms queue.
+ *   loss > hi   decrease to the rate that got through, (sent - lost) /
+ *               duration, minus the margin: offering 90 into 80 loses 11% and
+ *               lands at ~78 in one step; never by more than 30% per epoch (a
+ *               short burst of production traffic, or an epoch where the
+ *               window held the sender back, can make one epoch's delivered
+ *               rate very low);
+ *   loss < lo and queue <= q_lo (10 ms)
+ *               increase by a quarter of step_gbps (1% of the ceiling per
  *               RTT), doubled every four clean epochs in a row up to 10% of
  *               the ceiling per RTT, so the rate comes back quickly after
  *               production traffic leaves;
  *   otherwise   hold.
- * Queueing delay is a second, earlier signal where the path has a buffer
- * (the lab's shaper queues up to 100 ms before it drops; the SC circuit's
- * class has none, so there it stays at zero): delay above the lowest seen
- * by more than q_hi (30 ms) cuts the rate to 2% below what got through
- * (at most 5% per epoch), above q_lo (10 ms) holds it. The delay sample
- * carries up to one status interval of noise.
- * Epochs opened before the last cut are skipped, so a decrease is never
- * judged on traffic sent before it (one decrease per round trip).
- * Losses not caused by congestion (random loss above hi) also decrease the
- * rate; min_gbps is the floor.
+ * Epochs sent at less than half the rate (window full, source not ready,
+ * end of the transfer) only count for the drain. Epochs opened before the
+ * last cut (or before the end of a drain) are skipped, so a decrease is never judged on traffic sent before it. The
+ * delay sample carries up to one status interval of noise. Losses not caused
+ * by congestion (random loss above hi) also decrease the rate; min_gbps is
+ * the floor.
  */
 struct sr_rc {
   double rate_gbps, max_gbps, min_gbps, step_gbps;
   int clean;                  /* clean epochs in a row */
+  int startup;                /* still ramping up from start_frac */
   double lo, hi, margin;
   uint64_t q_lo_ns, q_hi_ns, base_delay_ns;
   uint64_t epoch_ns, judge_timeout_ns;
   uint32_t block;
-  int state;                  /* 0 measuring, 1 waiting for the verdict */
-  uint64_t t_open, t_close;
-  uint64_t last_cut;          /* open time of the first epoch sent after the last cut */
+  uint64_t last_cut;          /* epochs opened before this are not judged */
+  uint64_t drain_until_ns;    /* draining until then (0 = not draining) */
+  double restore_gbps;        /* rate after the drain */
   /* last verdict, for logs */
   double last_loss, last_delivered_gbps;
   uint64_t last_qdelay_ns;
-  uint64_t epochs, decreases, increases;
+  uint64_t epochs, decreases, increases, drains;
 };
+
+#define SR_RC_START_FRAC 0.7
+#define SR_RC_STARTUP_LOSS 0.05   /* start-up: loss that ends it (random loss is below) */
 
 static inline void sr_rc_init(struct sr_rc *rc, double max_gbps, double min_gbps, uint32_t block,
                               uint64_t epoch_ns, uint64_t judge_timeout_ns) {
   memset(rc, 0, sizeof(*rc));
-  rc->rate_gbps = rc->max_gbps = max_gbps;
+  rc->max_gbps = max_gbps;
   rc->min_gbps = min_gbps;
+  rc->rate_gbps = max_gbps * SR_RC_START_FRAC;
+  if (rc->rate_gbps < min_gbps) rc->rate_gbps = min_gbps;
+  rc->startup = 1;
   rc->step_gbps = max_gbps / 100;
   rc->lo = 0.005;
   rc->hi = 0.02;
@@ -454,25 +513,33 @@ static inline void sr_rc_init(struct sr_rc *rc, double max_gbps, double min_gbps
   rc->judge_timeout_ns = judge_timeout_ns;
 }
 
+/* Start at `gbps` instead of start_frac of the ceiling (1 = at the ceiling,
+ * no start-up ramp). */
+static inline void sr_rc_start_at(struct sr_rc *rc, double gbps) {
+  if (gbps <= 0) return;
+  if (gbps > rc->max_gbps) gbps = rc->max_gbps;
+  if (gbps < rc->min_gbps) gbps = rc->min_gbps;
+  rc->rate_gbps = gbps;
+  rc->startup = gbps < rc->max_gbps;
+}
+
 /*
  * Epochs are a quarter of the round-trip epoch and overlap: a new one opens
  * as soon as the previous one closes, and each is judged as soon as a later
  * transmission has arrived. A loss that starts in the middle of a round trip
  * is therefore seen up to 3/4 RTT sooner than with one epoch per RTT
  * (simulated production traffic on the 233 ms loop: see bench/README.md).
- * After a cut, epochs opened before it describe the old rate and are
- * skipped, so one congestion event cuts once per round trip.
  */
 static inline void sr_rc_open(struct sr_rc *rc, struct sr_tx *tx, uint64_t now) {
+  (void)rc;
   if (tx->ep_next - tx->ep_first >= SR_EPOCHS) return;     /* verdicts lag: wait */
   unsigned i = tx->ep_next % SR_EPOCHS;
   tx->ep[i].lo = tx->txseq + 1;
   tx->ep[i].hi = UINT64_MAX;
   tx->ep[i].lost = 0;
   tx->ep[i].t_open = now;
+  tx->ep[i].d_lo = tx->ep[i].d_hi = 0;
   tx->ep_next++;
-  rc->t_open = now;
-  rc->state = 0;
 }
 
 static inline void sr_rc_judge(struct sr_rc *rc, struct sr_tx *tx, unsigned i, uint64_t now);
@@ -480,6 +547,10 @@ static inline void sr_rc_judge(struct sr_rc *rc, struct sr_tx *tx, unsigned i, u
 /* Call often (every loop pass and after statuses). */
 static inline void sr_rc_tick(struct sr_rc *rc, struct sr_tx *tx, uint64_t now) {
   uint64_t sub = rc->epoch_ns / 4;
+  if (rc->drain_until_ns && now >= rc->drain_until_ns) {
+    rc->rate_gbps = rc->restore_gbps;
+    rc->drain_until_ns = 0;
+  }
   if (tx->ep_next == tx->ep_first) { sr_rc_open(rc, tx, now); return; }
   /* close the newest epoch after a quarter RTT and 512 transmissions (fewer
    * make the loss fraction noisy: 1% random loss looked like 3%) */
@@ -499,15 +570,25 @@ static inline void sr_rc_tick(struct sr_rc *rc, struct sr_tx *tx, uint64_t now) 
     sr_rc_judge(rc, tx, i, now);
     tx->ep_first++;
   }
-  if (tx->ep_next == tx->ep_first) sr_rc_open(rc, tx, now);
+  /* a closed newest epoch with no successor (32 were in flight): open one */
+  cur = (tx->ep_next - 1) % SR_EPOCHS;
+  if (tx->ep_next == tx->ep_first || tx->ep[cur].hi != UINT64_MAX) sr_rc_open(rc, tx, now);
+}
+
+static inline void sr_rc_cut(struct sr_rc *rc, double r) {
+  if (r < rc->min_gbps) r = rc->min_gbps;
+  if (r < rc->rate_gbps) rc->rate_gbps = r;
+  rc->decreases++;
+  rc->clean = 0;
+  rc->startup = 0;
 }
 
 static inline void sr_rc_judge(struct sr_rc *rc, struct sr_tx *tx, unsigned i, uint64_t now) {
-  (void)now;
   uint64_t n = tx->ep[i].hi - tx->ep[i].lo;
   double loss = (double)tx->ep[i].lost / n;
   double secs = (tx->ep[i].t_close - tx->ep[i].t_open) / 1e9;
-  double delivered = (n - tx->ep[i].lost) * (double)rc->block * 8 / secs / 1e9;
+  double got = (n - tx->ep[i].lost) * (double)rc->block * 8 / 1e9;   /* Gb that got through */
+  double delivered = got / secs;
   /* queueing delay: latest sample above the lowest ever seen */
   uint64_t qd = 0;
   if (tx->delay_ns) {
@@ -518,26 +599,48 @@ static inline void sr_rc_judge(struct sr_rc *rc, struct sr_tx *tx, unsigned i, u
   rc->last_loss = loss;
   rc->last_delivered_gbps = delivered;
   rc->epochs++;
-  if (tx->ep[i].t_open < rc->last_cut) return;   /* sent before the last cut */
-  if (loss > rc->hi) {
+#ifdef SR_RC_TRACE
+  fprintf(stderr, "judge t=%.3f n=%lu loss=%.4f deliv=%.1f qd=%.1fms rate=%.1f startup=%d skip=%d\n", now / 1e9,
+          (unsigned long)n, loss, delivered, qd / 1e6, rc->rate_gbps, rc->startup,
+          tx->ep[i].t_open < rc->last_cut || rc->drain_until_ns != 0);
+#endif
+  if (tx->ep[i].t_open < rc->last_cut || rc->drain_until_ns) return;   /* sent before the last cut */
+  uint64_t newest_open = tx->ep[(tx->ep_next - 1) % SR_EPOCHS].t_open;
+  /* sent well below the rate (window full, source not ready, end of the
+   * transfer): its loss and delivered rate say little about the path (at
+   * the end, 512 retransmissions with 2% random loss cut 90 to 63), and an
+   * increase would raise a rate that is not being used */
+  int app_limited = n * (double)rc->block * 8 / secs / 1e9 < 0.5 * rc->rate_gbps;
+  if (app_limited && qd <= rc->q_hi_ns) return;
+  if (qd > rc->q_hi_ns) {
+    /* drain: what got through, on the receiver's clock */
+    double rx_secs = secs;
+    if (tx->ep[i].d_lo && tx->ep[i].d_hi > tx->ep[i].d_lo) rx_secs += (tx->ep[i].d_hi - tx->ep[i].d_lo) / 1e9;
+    double target = got / rx_secs * (1 - rc->margin);
+    if (target > rc->rate_gbps) target = rc->rate_gbps;
+    if (target < rc->rate_gbps * 0.7) target = rc->rate_gbps * 0.7;
+    double f = (double)qd / rc->epoch_ns;
+    if (f > 0.5) f = 0.5;
+    double drain_rate = target * (1 - f);
+    uint64_t dur = (uint64_t)(qd / f);        /* = epoch_ns unless capped */
+    sr_rc_cut(rc, drain_rate);
+    rc->restore_gbps = target < rc->min_gbps ? rc->min_gbps : target;
+    rc->drain_until_ns = now + dur;
+    rc->last_cut = rc->drain_until_ns;       /* judge only what is sent after it */
+    rc->drains++;
+  } else if (loss > rc->hi && !(rc->startup && loss <= SR_RC_STARTUP_LOSS)) {
     double r = delivered * (1 - rc->margin);
     if (r < rc->rate_gbps * 0.7) r = rc->rate_gbps * 0.7;
-    if (r < rc->rate_gbps) rc->rate_gbps = r;
-    rc->last_cut = tx->ep[(tx->ep_next - 1) % SR_EPOCHS].t_open;   /* epochs from now on see it */
-    if (rc->rate_gbps < rc->min_gbps) rc->rate_gbps = rc->min_gbps;
-    rc->decreases++;
-    rc->clean = 0;
-  } else if (qd > rc->q_hi_ns) {
-    /* A queue is building, so the bottleneck is saturated and what got
-     * through is its rate: go a little below it, at most 5% per epoch (the
-     * delay lags by a round trip, so repeated 5% cuts would undershoot). */
-    double r = delivered * (1 - rc->margin);
-    if (r < rc->rate_gbps * 0.95) r = rc->rate_gbps * 0.95;
-    if (r < rc->rate_gbps) rc->rate_gbps = r;
-    rc->last_cut = tx->ep[(tx->ep_next - 1) % SR_EPOCHS].t_open;
-    if (rc->rate_gbps < rc->min_gbps) rc->rate_gbps = rc->min_gbps;
-    rc->decreases++;
-    rc->clean = 0;
+    sr_rc_cut(rc, r);
+    rc->last_cut = newest_open;               /* epochs from now on see it */
+  } else if (rc->startup && qd <= rc->q_lo_ns && loss <= SR_RC_STARTUP_LOSS) {
+    /* 25% per RTT: 1.25^(1/4) per quarter-RTT epoch. A few % of loss does
+     * not stop it: random loss is not a bottleneck (with 1% of it the ramp
+     * would otherwise end at half the ceiling for good), and overshooting
+     * one by 25% loses ~20%. */
+    rc->rate_gbps *= 1.0574;
+    if (rc->rate_gbps >= rc->max_gbps) { rc->rate_gbps = rc->max_gbps; rc->startup = 0; }
+    rc->increases++;
   } else if (loss < rc->lo && qd <= rc->q_lo_ns) {
     /* per quarter epoch: a quarter of 1% of the ceiling, doubling every
      * four clean quarters (one round trip) up to 10% per round trip */
@@ -550,6 +653,7 @@ static inline void sr_rc_judge(struct sr_rc *rc, struct sr_tx *tx, unsigned i, u
     rc->increases++;
   } else {
     rc->clean = 0;
+    rc->startup = 0;
   }
 }
 

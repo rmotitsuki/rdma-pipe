@@ -539,7 +539,7 @@ struct ucsr_tx_args {
   char *ctrl;                   /* status receive buffers (registered: ctrl_mr) */
   struct ibv_mr *ctrl_mr;
   size_t ctrl_buf;
-  double rtt_ms, ceiling_gbps;
+  double rtt_ms, ceiling_gbps, start_gbps;
   uint64_t status_ns;
 };
 
@@ -567,12 +567,13 @@ static int ucsr_send(struct ucsr_tx_args *a) {
   struct sr_rc rc;
   sr_rc_init(&rc, a->ceiling_gbps, 1, a->block, rtt_ns > 4 * interval ? rtt_ns : 4 * interval,
              1000000000ull + 4 * rtt_ns);
+  sr_rc_start_at(&rc, a->start_gbps);
   if (a->verbose)
     fprintf(stderr, "UC-SR send: %llu blocks of %u KiB, window %llu blocks (%.0f MiB), "
-            "rate %s %.1f Gb/s, status every %.1f ms, RTT %.2f ms\n",
+            "rate %s %.1f Gb/s (start %.1f), status every %.1f ms, RTT %.2f ms\n",
             (unsigned long long)nblocks, a->block / 1024U, (unsigned long long)nslots,
             (double)nslots * a->block / 1048576.0, a->adaptive ? "adaptive, ceiling" : "fixed",
-            a->ceiling_gbps, interval / 1e6, a->rtt_ms);
+            a->ceiling_gbps, a->adaptive ? rc.rate_gbps : a->ceiling_gbps, interval / 1e6, a->rtt_ms);
 
   struct ibv_send_wr wr[UCSR_POST_BATCH], *bad;
   struct ibv_sge sge[UCSR_POST_BATCH];
@@ -651,7 +652,11 @@ static int ucsr_send(struct ucsr_tx_args *a) {
       }
     }
 
-    if (now >= next_rto) { sr_tx_rto_scan(&tx, now); next_rto = now + interval; }
+    if (now >= next_rto) {
+      sr_tx_rto_scan(&tx, now);
+      sr_tx_tail_probe(&tx, now, 3 * interval);
+      next_rto = now + interval;
+    }
     if (a->adaptive) sr_rc_tick(&rc, &tx, now);
     double rate = a->adaptive ? rc.rate_gbps : a->ceiling_gbps;
     tokens += (now - last_tok) * rate / 8;
@@ -716,7 +721,8 @@ static int ucsr_send(struct ucsr_tx_args *a) {
     if (a->verbose && now >= next_report) {
       double dt = (now - last_report) / 1e9;
       uint64_t sent = (tx.tx_new + tx.tx_retx) - (last.tx_new + last.tx_retx);
-      uint64_t lost = (tx.nack_retx + tx.rto_retx) - (last.nack_retx + last.rto_retx);
+      uint64_t lost = (tx.nack_retx + tx.rto_retx + tx.probe_retx) -
+                      (last.nack_retx + last.rto_retx + last.probe_retx);
       fprintf(stderr, "Progress: %.2f GiB acknowledged; %.1f Gb/s goodput, %.1f Gb/s offered; "
               "lost %llu blocks (%.3f%%); rate %.1f Gb/s; delay %.1f-%.1f ms\n",
               (double)tx.base * a->block / 1073741824.0,
@@ -732,19 +738,19 @@ static int ucsr_send(struct ucsr_tx_args *a) {
     }
   }
   if (a->verbose) {
-    fprintf(stderr, "UC-SR send: %llu new + %llu retransmitted blocks (%llu by NACK, %llu by timeout); "
-            "delivered after 1/2/3/4+ transmissions: %llu / %llu / %llu / %llu\n",
+    fprintf(stderr, "UC-SR send: %llu new + %llu retransmitted blocks (%llu by NACK, %llu by tail probe, "
+            "%llu by timeout); delivered after 1/2/3/4+ transmissions: %llu / %llu / %llu / %llu\n",
             (unsigned long long)tx.tx_new, (unsigned long long)tx.tx_retx,
-            (unsigned long long)tx.nack_retx, (unsigned long long)tx.rto_retx,
+            (unsigned long long)tx.nack_retx, (unsigned long long)tx.probe_retx, (unsigned long long)tx.rto_retx,
             (unsigned long long)tx.retx_hist[0], (unsigned long long)tx.retx_hist[1],
             (unsigned long long)tx.retx_hist[2], (unsigned long long)tx.retx_hist[3]);
     if (bad_status || tx.rq_overflow)
       fprintf(stderr, "UC-SR send: %llu malformed statuses ignored, %llu retransmit queue overflows\n",
               (unsigned long long)bad_status, (unsigned long long)tx.rq_overflow);
     if (a->adaptive)
-      fprintf(stderr, "UC-SR rate control: %llu epochs, %llu cuts, %llu increases; final rate %.1f Gb/s\n",
-              (unsigned long long)rc.epochs, (unsigned long long)rc.decreases,
-              (unsigned long long)rc.increases, rc.rate_gbps);
+      fprintf(stderr, "UC-SR rate control: %llu epochs, %llu cuts (%llu queue drains), %llu increases; "
+              "final rate %.1f Gb/s\n", (unsigned long long)rc.epochs, (unsigned long long)rc.decreases,
+              (unsigned long long)rc.drains, (unsigned long long)rc.increases, rc.rate_gbps);
   }
   sr_tx_free(&tx);
   return failed ? -1 : 0;
@@ -904,13 +910,15 @@ int main(int argc, char *argv[]) {
    * selective repeat and rate control in software, for lossy long paths where
    * RC's go-back-N collapses. Regular files only.
    *   RDMA_UCSR_BLOCK_KB   block size (16; power of two, 4..1024)
-   *   RDMA_UCSR_RATE_GBPS  rate ceiling and start (default: interface speed)
+   *   RDMA_UCSR_RATE_GBPS  rate ceiling (default: interface speed)
+   *   RDMA_UCSR_START_GBPS starting rate (default: half the ceiling, then
+   *                        +25% per RTT until the first loss or queue)
    *   RDMA_UCSR_ADAPTIVE   1 (default): AIMD on own loss and queueing delay;
    *                        0: fixed rate at the ceiling
    *   RDMA_UCSR_STATUS_MS  receiver status interval (5)
    */
   int ucsr = 0, ucsr_adaptive = 1;
-  double ucsr_rate = 0.0, ucsr_status_ms = 5.0;
+  double ucsr_rate = 0.0, ucsr_status_ms = 5.0, ucsr_start = 0.0;
   uint32_t ucsr_block = 16384;
   {
     const char *tr = getenv("RDMA_TRANSPORT");
@@ -928,10 +936,11 @@ int main(int argc, char *argv[]) {
     const char *e;
     if ((e = getenv("RDMA_UCSR_BLOCK_KB")) && *e) ucsr_block = (uint32_t)strtoul(e, NULL, 10) * 1024U;
     if ((e = getenv("RDMA_UCSR_RATE_GBPS")) && *e) ucsr_rate = atof(e);
+    if ((e = getenv("RDMA_UCSR_START_GBPS")) && *e) ucsr_start = atof(e);
     if ((e = getenv("RDMA_UCSR_ADAPTIVE")) && *e) ucsr_adaptive = strcmp(e, "0") != 0 && strcmp(e, "off") != 0;
     if ((e = getenv("RDMA_UCSR_STATUS_MS")) && *e) ucsr_status_ms = atof(e);
-    if (ucsr && (ucsr_status_ms < 0.1 || ucsr_status_ms > 1000 || ucsr_rate < 0)) {
-      fprintf(stderr, "rdsend: invalid RDMA_UCSR_STATUS_MS or RDMA_UCSR_RATE_GBPS\n");
+    if (ucsr && (ucsr_status_ms < 0.1 || ucsr_status_ms > 1000 || ucsr_rate < 0 || ucsr_start < 0)) {
+      fprintf(stderr, "rdsend: invalid RDMA_UCSR_STATUS_MS, RDMA_UCSR_RATE_GBPS or RDMA_UCSR_START_GBPS\n");
       return EXIT_FAILURE;
     }
   }
@@ -1472,7 +1481,7 @@ int main(int argc, char *argv[]) {
         .nslots = nslots, .file_size = params.file_size, .chunks = chunks,
         .buf_size = buf_size, .block = ucsr_block, .ring_size = params.ring_size,
         .remote = ucsr_remote, .ctrl = ucsr_ctrl, .ctrl_mr = ucsr_cmr, .ctrl_buf = ucsr_cbuf,
-        .rtt_ms = ctrl_rtt_ms, .ceiling_gbps = ucsr_rate,
+        .rtt_ms = ctrl_rtt_ms, .ceiling_gbps = ucsr_rate, .start_gbps = ucsr_start,
         .status_ns = (uint64_t)params.status_us * 1000ull,
       };
       failed = ucsr_send(&ua) != 0;

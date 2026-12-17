@@ -35,6 +35,9 @@ struct cfg {
   double cap_gbps, queue_ms;
   double cap2_gbps, cap2_from_s, cap2_to_s;   /* capacity cap2 during [from, to) */
   int rc;                 /* rate control on */
+  double start_gbps;      /* rate control: starting rate (0 = default ramp from half) */
+  int no_probe;           /* no tail probe (timeout only) */
+  uint32_t tail_drop;     /* the first transmission of the last tail_drop blocks is lost */
   uint64_t seed;
   int no_txseq;           /* writes carry no transmission number (rdsend) */
   uint64_t credit;        /* receiver takes at most base + credit blocks (0 = all) */
@@ -51,7 +54,7 @@ struct sv { uint64_t t; struct sr_status *st; };
 
 struct result {
   double goodput_gbps, ideal_gbps, seconds, final_rate;
-  uint64_t retx, nack, rto, dropped, dups, stale, skipped, sent, decreases;
+  uint64_t retx, nack, rto, probe, dropped, dups, stale, skipped, sent, decreases;
   int ok;
 };
 
@@ -79,6 +82,7 @@ static struct result run(const struct cfg *c, int verbose) {
   sr_loss_init(&cl, c->ctrl_loss, 1, 777);
   uint64_t epoch = rtt_ns > 4 * interval ? rtt_ns : 4 * interval;
   sr_rc_init(&rc, c->gbps, 1, block, epoch, 1000000000ull + 4 * rtt_ns);
+  sr_rc_start_at(&rc, c->start_gbps);
   uint64_t stall = (uint64_t)(c->stall_ms * 1e6), stall_every = (uint64_t)(c->stall_every_ms * 1e6);
   uint64_t qns = (uint64_t)(c->queue_ms * 1e6);
   uint64_t c2from = (uint64_t)(c->cap2_from_s * 1e9), c2to = (uint64_t)(c->cap2_to_s * 1e9);
@@ -149,7 +153,11 @@ static struct result run(const struct cfg *c, int verbose) {
       sh = (sh + 1) % scap;
     }
     /* 4. timeout scan, rate control */
-    if (t >= next_rto) { sr_tx_rto_scan(&tx, t); next_rto = t + interval; }
+    if (t >= next_rto) {
+      sr_tx_rto_scan(&tx, t);
+      if (!c->no_probe) sr_tx_tail_probe(&tx, t, 3 * interval);
+      next_rto = t + interval;
+    }
     if (c->rc) sr_rc_tick(&rc, &tx, t);
     /* 5. sender */
     if (t >= wire_free) {
@@ -170,6 +178,9 @@ static struct result run(const struct cfg *c, int verbose) {
           if (k + 1 > slot_chunk[s]) slot_chunk[s] = k + 1;
         }
         int lost = sr_loss_drop(&l);
+        if (!lost && c->tail_drop && b + c->tail_drop >= nblocks && tx.tx_count[b % nslots] == 1) {
+          lost = 1; bdrops++;
+        }
         if (!lost && t >= (uint64_t)(c->out_from_s * 1e9) && t < (uint64_t)(c->out_to_s * 1e9)) { lost = 1; bdrops++; }
         uint64_t arrive = t + d;
         if (!lost && c->cap_gbps > 0) {
@@ -224,7 +235,7 @@ static struct result run(const struct cfg *c, int verbose) {
     ideal_rate = acc / t;
   }
   res.ideal_gbps = nblocks * (double)block * 8 / (nblocks * block * 8.0 / ideal_rate + d);
-  res.retx = tx.tx_retx; res.nack = tx.nack_retx; res.rto = tx.rto_retx;
+  res.retx = tx.tx_retx; res.nack = tx.nack_retx; res.rto = tx.rto_retx; res.probe = tx.probe_retx;
   res.dropped = drops; res.dups = rx.dups; res.stale = rx.stale; res.skipped = rx.skipped;
   res.sent = tx.tx_new + tx.tx_retx;
   res.final_rate = rc.rate_gbps; res.decreases = rc.decreases;
@@ -232,11 +243,12 @@ static struct result run(const struct cfg *c, int verbose) {
            rx.skipped <= drops && !stalled && tx.rq_overflow == 0 &&
            bad_status == 0 && ring_violations == 0;
   if (verbose) {
-    printf("%-34s goodput %6.2f Gb/s (%5.1f%% of %.0f) %5.1f s, loss %6.3f%%, retx %lu (nack %lu rto %lu), dups %lu",
+    printf("%-34s goodput %6.2f Gb/s (%5.1f%% of %.0f) %5.1f s, loss %6.3f%%, retx %lu (nack %lu probe %lu rto %lu), dups %lu",
            c->name, res.goodput_gbps, 100 * res.goodput_gbps / res.ideal_gbps, ideal_rate, res.seconds,
-           100.0 * drops / res.sent, (unsigned long)res.retx, (unsigned long)res.nack, (unsigned long)res.rto,
-           (unsigned long)res.dups);
-    if (c->rc) printf(", rate %.1f (%lu cuts, %lu epochs)", rc.rate_gbps, (unsigned long)rc.decreases, (unsigned long)rc.epochs);
+           100.0 * drops / res.sent, (unsigned long)res.retx, (unsigned long)res.nack, (unsigned long)res.probe,
+           (unsigned long)res.rto, (unsigned long)res.dups);
+    if (c->rc) printf(", rate %.1f (%lu cuts, %lu drains, %lu epochs)", rc.rate_gbps, (unsigned long)rc.decreases,
+                      (unsigned long)rc.drains, (unsigned long)rc.epochs);
     printf(" %s%s%s\n", res.ok ? "OK" : "FAIL", stalled ? " (stalled)" : "",
            tx.rq_overflow ? " (retransmit queue overflowed)" : "");
     if (bad_status || ring_violations)
@@ -414,6 +426,29 @@ int main(int argc, char **argv) {
     free(st);
     printf("malformed statuses: %s\n", ok ? "refused OK" : "FAIL");
     fail |= !ok;
+  }
+
+  /* start-up, drain and tail probe (28 GiB on the 233 ms loop, window 8 GiB) */
+  printf("-- start-up ramp, queue drain, tail probe (loop 233 ms, 78 Gb/s shaper, 28 GiB)\n");
+  {
+    double qs[] = {100, 250};
+    for (int i = 0; i < 2; i++) {
+      char *nm = malloc(64);
+      snprintf(nm, 64, "start at 100, %.0f ms queue", qs[i]);
+      c = base(nm, 100, 233, 16, 0, 0, 1, 28); c.window_mib = 8192; c.cap_gbps = 78.3;
+      c.queue_ms = qs[i]; c.rc = 1; c.no_txseq = 1; c.start_gbps = 100;
+      r = run(&c, 1); fail |= !r.ok || r.goodput_gbps < 0.95 * 75.4;   /* drain: no lasting queue */
+      c.name = qs[i] > 200 ? "default start (70), 250 ms queue" : "default start (70), 100 ms queue";
+      c.start_gbps = 0;
+      r = run(&c, 1); fail |= !r.ok || r.goodput_gbps < 0.93 * 75.4;
+    }
+    c = base("last 8 blocks lost, tail probe", 78, 233, 16, 0, 0, 1, 28); c.window_mib = 8192;
+    c.rc = 1; c.no_txseq = 1; c.start_gbps = 78; c.tail_drop = 8;
+    struct result rp = run(&c, 1);
+    c.name = "last 8 blocks lost, timeout only"; c.no_probe = 1;
+    struct result rt = run(&c, 1);
+    printf("tail probe: %.3f s vs %.3f s with the timeout only\n", rp.seconds, rt.seconds);
+    fail |= !rp.ok || !rt.ok || rp.probe != 8 || rp.dups || rp.seconds > rt.seconds - 0.3;
   }
 
   printf("-- outage: every write lost for 2 s (production traffic takes the whole class)\n");
