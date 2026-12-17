@@ -260,12 +260,14 @@ static inline void sr_tx_on_status(struct sr_tx *tx, const struct sr_status *st,
     tx->base = st->base;
   }
   if (st->highest > tx->highest) tx->highest = st->highest;
-  if (st->txseq > tx->seen_txseq) { tx->seen_txseq = st->txseq; tx->seen_moved_ns = now; }
-  if (st->txseq && tx->txseq - st->txseq <= tx->txmask) {
+  /* delay: only from a status that reports a newer write (an old one would
+   * measure how long nothing arrived, not the path) */
+  if (st->txseq > tx->seen_txseq && tx->txseq - st->txseq <= tx->txmask) {
     tx->delay_ns = now - tx->txsend[st->txseq & tx->txmask];
     if (tx->delay_ns < tx->delay_min_ns) tx->delay_min_ns = tx->delay_ns;
     if (tx->delay_ns > tx->delay_max_ns) tx->delay_max_ns = tx->delay_ns;
   }
+  if (st->txseq > tx->seen_txseq) { tx->seen_txseq = st->txseq; tx->seen_moved_ns = now; }
   uint64_t span = st->highest > st->base ? st->highest - st->base : 0;
   for (uint64_t i = 0; i < st->nwords; i++) {
     uint64_t miss = ~st->bits[i];

@@ -105,7 +105,8 @@ itself. Each side writes one line per second:
   simulation it catches about 99% of the losses at 1% loss.
 - **Sender `delay_min_ms`/`delay_max_ms`:** age of the newest write the
   receiver had when its status reached the sender: RTT plus queueing on the
-  path plus up to one status interval. Above RTT + interval it measures the
+  path plus up to one status interval. Taken only from statuses that report
+  a newer write, so a pause in arrivals does not inflate it. Above RTT + interval it measures the
   queue in front of the receiver (a router shaper, for example).
 - `goodput_gbps` is acknowledged (sender) or unique received (receiver) data;
   `offered_gbps` includes retransmissions.
