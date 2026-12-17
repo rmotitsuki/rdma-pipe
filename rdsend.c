@@ -596,9 +596,15 @@ static int ucsr_send(struct ucsr_tx_args *a) {
   struct sr_tx last = tx;
   int failed = 0;
   uint64_t bad_status = 0;
+  /* time with nothing new to send because of the receiver's limit (its disk
+   * or memory not ready), the window, or the source not read yet */
+  enum { HELD_NONE, HELD_RX, HELD_WINDOW, HELD_SRC } held = HELD_NONE;
+  uint64_t held_ns[4] = {0}, last_held[4] = {0}, last_loop = t0;
 
   while (tx.base < nblocks && !failed) {
     uint64_t now = ucsr_now_ns();
+    held_ns[held] += now - last_loop;
+    last_loop = now;
     /* statuses */
     int cn = ibv_poll_cq(a->ccq, 64, wc);
     if (cn < 0) { fprintf(stderr, "rdsend: ibv_poll_cq control failed\n"); failed = 1; break; }
@@ -700,6 +706,12 @@ static int ucsr_send(struct ucsr_tx_args *a) {
       if (k) wr[k - 1].next = &wr[k];
       k++;
     }
+    held = HELD_NONE;
+    if (idle && tx.next < nblocks && tx.rq_head == tx.rq_tail) {
+      if (tx.rx_limit && tx.next >= tx.rx_limit) held = HELD_RX;
+      else if (tx.next >= tx.base + nslots) held = HELD_WINDOW;
+      else if (tx.next >= tx.src_limit) held = HELD_SRC;
+    }
     if (k) {
       /* Nothing more to send for now: signal the last write, so its
        * completion arrives and the read slots it used can be released (with
@@ -730,12 +742,17 @@ static int ucsr_send(struct ucsr_tx_args *a) {
       uint64_t lost = (tx.nack_retx + tx.rto_retx + tx.probe_retx) -
                       (last.nack_retx + last.rto_retx + last.probe_retx);
       fprintf(stderr, "Progress: %.2f GiB acknowledged; %.1f Gb/s goodput, %.1f Gb/s offered; "
-              "lost %llu blocks (%.3f%%); rate %.1f Gb/s; delay %.1f-%.1f ms\n",
+              "lost %llu blocks (%.3f%%); rate %.1f Gb/s; delay %.1f-%.1f ms; "
+              "held by receiver %.0f%%, window %.0f%%, source %.0f%%\n",
               (double)tx.base * a->block / 1073741824.0,
               (tx.base - last.base) * (double)a->block * 8 / dt / 1e9,
               sent * (double)a->block * 8 / dt / 1e9, (unsigned long long)lost,
               sent ? 100.0 * lost / sent : 0.0, rate,
-              tx.delay_min_ns == UINT64_MAX ? 0.0 : tx.delay_min_ns / 1e6, tx.delay_max_ns / 1e6);
+              tx.delay_min_ns == UINT64_MAX ? 0.0 : tx.delay_min_ns / 1e6, tx.delay_max_ns / 1e6,
+              (held_ns[HELD_RX] - last_held[HELD_RX]) / 1e7 / dt,
+              (held_ns[HELD_WINDOW] - last_held[HELD_WINDOW]) / 1e7 / dt,
+              (held_ns[HELD_SRC] - last_held[HELD_SRC]) / 1e7 / dt);
+      memcpy(last_held, held_ns, sizeof(last_held));
       tx.delay_min_ns = UINT64_MAX;
       tx.delay_max_ns = 0;
       last = tx;
@@ -750,6 +767,10 @@ static int ucsr_send(struct ucsr_tx_args *a) {
             (unsigned long long)tx.nack_retx, (unsigned long long)tx.probe_retx, (unsigned long long)tx.rto_retx,
             (unsigned long long)tx.retx_hist[0], (unsigned long long)tx.retx_hist[1],
             (unsigned long long)tx.retx_hist[2], (unsigned long long)tx.retx_hist[3]);
+    double total_s = (ucsr_now_ns() - t0) / 1e9;
+    fprintf(stderr, "UC-SR send: held with nothing new to send: by the receiver's limit %.2f s, "
+            "by the window %.2f s, by the source %.2f s (of %.2f s)\n", held_ns[HELD_RX] / 1e9,
+            held_ns[HELD_WINDOW] / 1e9, held_ns[HELD_SRC] / 1e9, total_s);
     if (bad_status || tx.rq_overflow)
       fprintf(stderr, "UC-SR send: %llu malformed statuses ignored, %llu retransmit queue overflows\n",
               (unsigned long long)bad_status, (unsigned long long)tx.rq_overflow);

@@ -608,6 +608,7 @@ static int ucsr_receive(struct ucsr_rx_args *a) {
   uint64_t interval = a->status_ns, t0 = ucsr_now_ns();
   uint64_t next_status = t0 + interval, last_gap = 0, next_report = t0 + 1000000000ull;
   uint64_t chunks_done = 0, prefix = 0, statuses = 0, last_skipped = 0, last_received = 0;
+  uint64_t last_prefix = 0;
   int ctrl_inflight = 0, ctrl_next = 0, consumed = 0, final_sent = 0, sentinel = 0, failed = 0;
   double last_report = now_sec();
   rx.limit = ucsr_rx_limit(a, nblocks, &prefix);
@@ -735,11 +736,17 @@ static int ucsr_receive(struct ucsr_rx_args *a) {
     if (a->verbose && now >= next_report) {
       double t = now_sec(), dt = t - last_report;
       uint64_t got = rx.received - last_received, miss = rx.skipped - last_skipped;
+      char disk[96] = "";
+      if (a->mode == UCSR_RX_DIRECT)   /* chunks on disk; the limit waits for them */
+        snprintf(disk, sizeof(disk), "; on disk %.2f GiB (%.1f Gb/s)",
+                 (double)prefix * a->buf_size / 1073741824.0,
+                 (prefix - last_prefix) * (double)a->buf_size * 8 / dt / 1e9);
       fprintf(stderr, "Progress: %.2f GiB received; %.1f Gb/s; missing %llu blocks (%.3f%%); "
-              "holes span %llu; statuses %llu\n",
+              "holes span %llu; statuses %llu%s\n",
               (double)rx.base * a->block / 1073741824.0, got * (double)a->block * 8 / dt / 1e9,
               (unsigned long long)miss, got + miss ? 100.0 * miss / (got + miss) : 0.0,
-              (unsigned long long)(rx.highest - rx.base), (unsigned long long)statuses);
+              (unsigned long long)(rx.highest - rx.base), (unsigned long long)statuses, disk);
+      last_prefix = prefix;
       last_received = rx.received; last_skipped = rx.skipped; last_report = t; statuses = 0;
       next_report = now + 1000000000ull;
     }
