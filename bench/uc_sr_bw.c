@@ -375,7 +375,7 @@ static int run_receiver(struct opts *o, int sock) {
   uint64_t t0 = now_ns(), next_status = t0 + interval, last_gap = 0, next_report = t0 + 1000000000ull;
   uint64_t bad_data = 0, last_report = t0;
   struct sr_rx last = rx;   /* counters at the previous report */
-  FILE *log = open_log(o, "t_s,goodput_gbps,blocks_received,blocks_missing,loss_seen_pct,duplicates,holes_span,base,statuses,rq_min,max_loop_ms");
+  FILE *log = open_log(o, "t_s,goodput_gbps,blocks_received,blocks_missing,loss_seen_pct,duplicates,holes_span,base,statuses,rq_min,max_loop_ms,reordered");
   int ctrl_inflight = 0, ctrl_next = 0, consumed = 0;
   int rq_min = c.rq_depth;          /* fewest receive WRs left in the last second */
   uint64_t statuses = 0, last_statuses = 0, max_gap_ns = 0, last_loop = t0;
@@ -461,15 +461,17 @@ static int run_receiver(struct opts *o, int sock) {
       double loss = got + miss ? 100.0 * miss / (got + miss) : 0;
       if (o->verbose)
         printf("rx %6.1f s: %7.2f Gb/s, %.2f GiB unique, missing %lu blocks (%.3f%%), holes span %lu, dups %lu; "
-               "statuses %lu, fewest receive WRs %d of %d, longest loop pass %.2f ms\n",
+               "statuses %lu, fewest receive WRs %d of %d, longest loop pass %.2f ms, reordered %lu\n",
                (now - t0) / 1e9, gbps, rx.received * (double)p.block / 1073741824.0, (unsigned long)miss,
                loss, (unsigned long)(rx.highest - rx.base), (unsigned long)(rx.dups - last.dups),
-               (unsigned long)(statuses - last_statuses), rq_min, c.rq_depth, max_gap_ns / 1e6);
+               (unsigned long)(statuses - last_statuses), rq_min, c.rq_depth, max_gap_ns / 1e6,
+               (unsigned long)(rx.reordered - last.reordered));
       if (log)
-        fprintf(log, "%.3f,%.3f,%lu,%lu,%.4f,%lu,%lu,%lu,%lu,%d,%.3f\n", (now - t0) / 1e9, gbps, (unsigned long)got,
+        fprintf(log, "%.3f,%.3f,%lu,%lu,%.4f,%lu,%lu,%lu,%lu,%d,%.3f,%lu\n", (now - t0) / 1e9, gbps, (unsigned long)got,
                 (unsigned long)miss, loss, (unsigned long)(rx.dups - last.dups),
                 (unsigned long)(rx.highest - rx.base), (unsigned long)rx.base,
-                (unsigned long)(statuses - last_statuses), rq_min, max_gap_ns / 1e6);
+                (unsigned long)(statuses - last_statuses), rq_min, max_gap_ns / 1e6,
+                (unsigned long)(rx.reordered - last.reordered));
       last_statuses = statuses;
       rq_min = c.rq_depth;
       max_gap_ns = 0;
@@ -483,8 +485,8 @@ static int run_receiver(struct opts *o, int sock) {
   printf("receiver: %.2f GiB in %.3f s = %.2f Gb/s goodput; duplicates %lu, stale %lu, bad data %lu\n",
          bytes / 1073741824.0, secs, bytes * 8 / secs / 1e9, (unsigned long)rx.dups,
          (unsigned long)rx.stale, (unsigned long)bad_data);
-  printf("receiver: %lu blocks found missing in all (%.3f%% of blocks)\n", (unsigned long)rx.skipped,
-         100.0 * rx.skipped / (rx.received + rx.skipped));
+  printf("receiver: %lu blocks found missing in all (%.3f%% of blocks); %lu arrived out of order\n",
+         (unsigned long)rx.skipped, 100.0 * rx.skipped / (rx.received + rx.skipped), (unsigned long)rx.reordered);
   print_cpu("receiver", secs);
   if (log) fclose(log);
   return 0;

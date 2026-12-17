@@ -166,7 +166,7 @@ static struct result run(const struct cfg *c, int verbose) {
   res.dropped = drops; res.dups = rx.dups; res.stale = rx.stale; res.skipped = rx.skipped;
   res.sent = tx.tx_new + tx.tx_retx;
   res.final_rate = rc.rate_gbps; res.decreases = rc.decreases;
-  res.ok = rx.base == nblocks && rx.dups == 0 && rx.received == nblocks && tx.base == nblocks &&
+  res.ok = rx.base == nblocks && rx.dups == 0 && rx.reordered == 0 && rx.received == nblocks && tx.base == nblocks &&
            rx.skipped <= drops;
   if (verbose) {
     printf("%-34s goodput %6.2f Gb/s (%5.1f%% of %.0f) %5.1f s, loss %6.3f%%, retx %lu (nack %lu rto %lu), dups %lu",

@@ -111,7 +111,7 @@ itself. Each side writes one line per second:
 | Side | Columns |
 |---|---|
 | sender | `t_s, goodput_gbps, offered_gbps, new_blocks, retx_blocks, nack_lost, timeout_lost, simulated_drops, loss_pct, in_flight, statuses, delay_min_ms, delay_max_ms, rate_gbps` |
-| receiver | `t_s, goodput_gbps, blocks_received, blocks_missing, loss_seen_pct, duplicates, holes_span, base` |
+| receiver | `t_s, goodput_gbps, blocks_received, blocks_missing, loss_seen_pct, duplicates, holes_span, base, statuses, rq_min, max_loop_ms, reordered` |
 
 - **Sender `loss_pct`:** blocks found lost this second (by NACK or timeout) over
   blocks sent this second. Detection lags the send by about one RTT, so a burst
@@ -126,6 +126,11 @@ itself. Each side writes one line per second:
   path plus up to one status interval. Taken only from statuses that report
   a newer write, so a pause in arrivals does not inflate it. Above RTT + interval it measures the
   queue in front of the receiver (a router shaper, for example).
+- **Receiver `reordered`:** arrivals whose transmission number is lower than
+  one already received. The loss rule assumes writes arrive in order (true on
+  one QP over a path that does not reorder); a non-zero count means the path
+  reorders, which also makes UC drop whole multi-packet blocks (the reason
+  SDR-RDMA sends one write per packet). It must stay 0.
 - `goodput_gbps` is acknowledged (sender) or unique received (receiver) data;
   `offered_gbps` includes retransmissions.
 

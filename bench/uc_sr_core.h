@@ -76,6 +76,8 @@ struct sr_rx {
   uint64_t skipped;   /* blocks found missing when a later one arrived (losses seen) */
   uint64_t seq;
   uint64_t txseq;     /* highest transmission number received */
+  uint64_t reordered; /* arrivals older than one already received: the path
+                         reordered (the loss rule assumes it does not) */
   int new_gap;        /* a gap opened since the last status */
 };
 
@@ -106,6 +108,7 @@ static inline uint64_t sr_rx_block_of(const struct sr_rx *rx, uint32_t imm) {
  * 0 if duplicate or stale. */
 static inline int sr_rx_on_block(struct sr_rx *rx, uint64_t b, uint64_t txseq) {
   if (txseq > rx->txseq) rx->txseq = txseq;
+  else if (txseq) rx->reordered++;
   if (b == UINT64_MAX || b < rx->base || b >= rx->base + rx->nslots || b >= rx->nblocks) {
     rx->stale++;
     return 0;
