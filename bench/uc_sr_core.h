@@ -166,6 +166,10 @@ struct sr_tx {
   uint64_t txseq;       /* transmissions so far (the last one's number) */
   uint64_t seen_txseq;  /* receiver's txseq from the latest status */
   uint64_t seen_moved_ns; /* when seen_txseq last advanced */
+  uint64_t *txsend;     /* send time by transmission number (ring) */
+  uint64_t txmask;
+  uint64_t delay_ns;    /* age of seen_txseq when its status arrived: RTT + queueing + up to one interval */
+  uint64_t delay_min_ns, delay_max_ns;  /* since the caller last reset them */
   uint32_t *tx_count;   /* per slot */
   uint8_t *queued;      /* per slot: in the retransmit queue */
   uint64_t *rq;         /* retransmit queue (ring of block numbers) */
@@ -186,14 +190,17 @@ static inline int sr_tx_init(struct sr_tx *tx, uint64_t nblocks, uint64_t nslots
   tx->rq_cap = nslots + 1;
   tx->last_send = calloc(nslots, sizeof(uint64_t));
   tx->last_txseq = calloc(nslots, sizeof(uint64_t));
+  tx->txmask = (1ull << 22) - 1;   /* 4 M transmissions in flight at most */
+  tx->txsend = calloc(tx->txmask + 1, sizeof(uint64_t));
+  tx->delay_min_ns = UINT64_MAX;
   tx->tx_count = calloc(nslots, sizeof(uint32_t));
   tx->queued = calloc(nslots, 1);
   tx->rq = calloc(tx->rq_cap, sizeof(uint64_t));
-  return (tx->last_send && tx->last_txseq && tx->tx_count && tx->queued && tx->rq) ? 0 : -1;
+  return (tx->last_send && tx->last_txseq && tx->txsend && tx->tx_count && tx->queued && tx->rq) ? 0 : -1;
 }
 
 static inline void sr_tx_free(struct sr_tx *tx) {
-  free(tx->last_send); free(tx->last_txseq); free(tx->tx_count); free(tx->queued); free(tx->rq);
+  free(tx->last_send); free(tx->last_txseq); free(tx->txsend); free(tx->tx_count); free(tx->queued); free(tx->rq);
 }
 
 static inline void sr_tx_queue(struct sr_tx *tx, uint64_t b) {
@@ -231,6 +238,7 @@ static inline uint64_t sr_tx_sent(struct sr_tx *tx, uint64_t b, uint64_t now) {
   tx->tx_count[s]++;
   tx->last_send[s] = now;
   tx->last_txseq[s] = ++tx->txseq;
+  tx->txsend[tx->txseq & tx->txmask] = now;
   return tx->txseq;
 }
 
@@ -253,6 +261,11 @@ static inline void sr_tx_on_status(struct sr_tx *tx, const struct sr_status *st,
   }
   if (st->highest > tx->highest) tx->highest = st->highest;
   if (st->txseq > tx->seen_txseq) { tx->seen_txseq = st->txseq; tx->seen_moved_ns = now; }
+  if (st->txseq && tx->txseq - st->txseq <= tx->txmask) {
+    tx->delay_ns = now - tx->txsend[st->txseq & tx->txmask];
+    if (tx->delay_ns < tx->delay_min_ns) tx->delay_min_ns = tx->delay_ns;
+    if (tx->delay_ns > tx->delay_max_ns) tx->delay_max_ns = tx->delay_ns;
+  }
   uint64_t span = st->highest > st->base ? st->highest - st->base : 0;
   for (uint64_t i = 0; i < st->nwords; i++) {
     uint64_t miss = ~st->bits[i];

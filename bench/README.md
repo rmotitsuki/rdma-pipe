@@ -92,7 +92,7 @@ itself. Each side writes one line per second:
 
 | Side | Columns |
 |---|---|
-| sender | `t_s, goodput_gbps, offered_gbps, new_blocks, retx_blocks, nack_lost, timeout_lost, simulated_drops, loss_pct, in_flight` |
+| sender | `t_s, goodput_gbps, offered_gbps, new_blocks, retx_blocks, nack_lost, timeout_lost, simulated_drops, loss_pct, in_flight, statuses, delay_min_ms, delay_max_ms` |
 | receiver | `t_s, goodput_gbps, blocks_received, blocks_missing, loss_seen_pct, duplicates, holes_span, base` |
 
 - **Sender `loss_pct`:** blocks found lost this second (by NACK or timeout) over
@@ -103,6 +103,10 @@ itself. Each side writes one line per second:
   over the blocks that should have arrived. It does not see a lost
   retransmission (it arrives below the receiver's highest block), so in the
   simulation it catches about 99% of the losses at 1% loss.
+- **Sender `delay_min_ms`/`delay_max_ms`:** age of the newest write the
+  receiver had when its status reached the sender: RTT plus queueing on the
+  path plus up to one status interval. Above RTT + interval it measures the
+  queue in front of the receiver (a router shaper, for example).
 - `goodput_gbps` is acknowledged (sender) or unique received (receiver) data;
   `offered_gbps` includes retransmissions.
 

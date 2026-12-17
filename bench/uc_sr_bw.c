@@ -550,7 +550,7 @@ static int run_sender(struct opts *o, int sock) {
   uint64_t last_report = t0, last_sim = 0;
   struct sr_tx last = tx;   /* counters at the previous report (arrays not used) */
   FILE *log = open_log(o, "t_s,goodput_gbps,offered_gbps,new_blocks,retx_blocks,nack_lost,"
-                          "timeout_lost,simulated_drops,loss_pct,in_flight,statuses");
+                          "timeout_lost,simulated_drops,loss_pct,in_flight,statuses,delay_min_ms,delay_max_ms");
 
   /* no status for this long: the receiver or the path is gone */
   uint64_t watchdog = 20 * rtt_ns + 50 * interval;
@@ -627,18 +627,22 @@ static int run_sender(struct opts *o, int sock) {
       /* losses detected this second (NACK or timeout) over blocks sent this second;
        * detection lags the send by about one RTT */
       double lossp = sent ? 100.0 * lost / sent : 0;
+      double dmin = tx.delay_min_ns == UINT64_MAX ? 0 : tx.delay_min_ns / 1e6, dmax = tx.delay_max_ns / 1e6;
       if (o->verbose)
         printf("tx %6.1f s: goodput %7.2f Gb/s, offered %7.2f Gb/s, lost %lu blocks (%.3f%%; nack %lu, rto %lu, "
-               "simulated %lu), in flight %lu, statuses %lu\n",
+               "simulated %lu), in flight %lu, statuses %lu, delay %.1f-%.1f ms\n",
                (now - t0) / 1e9, good, offered, (unsigned long)lost, lossp,
                (unsigned long)(tx.nack_retx - last.nack_retx), (unsigned long)(tx.rto_retx - last.rto_retx),
-               (unsigned long)sim, (unsigned long)(tx.next - tx.base), (unsigned long)(tx.statuses - last.statuses));
+               (unsigned long)sim, (unsigned long)(tx.next - tx.base), (unsigned long)(tx.statuses - last.statuses),
+               dmin, dmax);
       if (log)
-        fprintf(log, "%.3f,%.3f,%.3f,%lu,%lu,%lu,%lu,%lu,%.4f,%lu,%lu\n", (now - t0) / 1e9, good, offered,
+        fprintf(log, "%.3f,%.3f,%.3f,%lu,%lu,%lu,%lu,%lu,%.4f,%lu,%lu,%.3f,%.3f\n", (now - t0) / 1e9, good, offered,
                 (unsigned long)(tx.tx_new - last.tx_new), (unsigned long)(tx.tx_retx - last.tx_retx),
                 (unsigned long)(tx.nack_retx - last.nack_retx), (unsigned long)(tx.rto_retx - last.rto_retx),
                 (unsigned long)sim, lossp, (unsigned long)(tx.next - tx.base),
-                (unsigned long)(tx.statuses - last.statuses));
+                (unsigned long)(tx.statuses - last.statuses), dmin, dmax);
+      tx.delay_min_ns = UINT64_MAX;
+      tx.delay_max_ns = 0;
       last = tx;
       last_sim = loss.dropped;
       last_report = now;
