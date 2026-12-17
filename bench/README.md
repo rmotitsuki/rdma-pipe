@@ -47,18 +47,21 @@ handling moves to software, where it can be selective.
   overran the 80G shaper in the lab and made the loss oscillate.)
 - **Rate control (`-A`, phase 3):** AIMD on the sender's own loss rate, the
   only signal on a path whose low-priority class has no buffer and no ECN.
-  Time is cut into epochs of max(RTT, 4 status intervals). An epoch is the
-  range of transmission numbers sent during it; once a later transmission
-  has arrived, all of its losses are known and it is judged. Loss above 2%:
-  the rate drops to what got through in the epoch, (sent − lost) / duration,
-  minus 2% (offering 90 into 80 loses 11% and lands at about 78 in one
-  step), never by more than half. Loss below 0.5%: the rate grows by 1% of
-  the ceiling, doubled after each clean epoch in a row up to 10%, so it
-  comes back quickly after production traffic leaves. In between: hold. The
+  Time is cut into epochs of a quarter of max(RTT, 4 status intervals),
+  back to back and several in flight (at least 512 transmissions each). An
+  epoch is the range of transmission numbers sent during it; once a later
+  transmission has arrived, all of its losses are known and it is judged;
+  epochs opened before the last cut are skipped. Loss above 2%: the rate
+  drops to what got through in the epoch, (sent − lost) / duration, minus 2%
+  (offering 90 into 80 loses 11% and lands at about 78 in one step), never
+  by more than 30% per epoch. Loss below 0.5%: the rate grows by 1% of the
+  ceiling per RTT, doubling every clean RTT up to 10% per RTT, so it comes
+  back quickly after production traffic leaves. In between: hold. The
   ceiling and starting point are `-r` (100 Gb/s without it). Random loss
   that is not congestion also cuts the rate when it is above 2%. Queueing
   delay (the delay column above the lowest seen) is an earlier signal where
-  the path has a buffer: above 30 ms the rate drops 5% per epoch, above
+  the path has a buffer: above 30 ms the rate drops to 2% below what got
+  through (at most 5% per epoch), above
   10 ms it holds. On the SC circuit's class (no buffer) it stays at zero.
 
 The state machine and the rate control are in `uc_sr_core.h`, with no verbs,
@@ -181,6 +184,13 @@ RTT: a window of 4 × BDP or more absorbs them.
 | Same, capacity 80 → 50 for 3 s → 80, 80 GiB | — | 65.0 Gb/s (92% of the 70.8 possible), 2.6% loss |
 | No shaper, 1% random loss, 40 GiB | — | holds at 90 (loss between the thresholds) |
 | Lab: 0.11 ms, 100 ms queue, 2 GiB window | 80.0 Gb/s, 2.3% loss | 79.8 Gb/s, no loss (delay guard) |
+
+Quarter-RTT epochs against one epoch per RTT, with a
+production-traffic model (the capacity left for us drops from 80 to 30-60
+Gb/s for 0.3-1.5 s, on average every 3 s; 233 ms; 5 seeds): no buffer 81.9%
+→ 87.6% of the capacity left, 100 ms queue 84.2% → 89.2%. An oracle that
+knows the capacity one RTT late gets 95.4%; a fixed rate of 85 (no rate
+control) 78.7%, losing 14.7% of what it sends.
 
 With no buffer the controller holds slightly above the capacity, losing 1–2%
 (the target band), which selective repeat recovers cheaply.

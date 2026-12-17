@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <math.h>
 #include "../uc_sr_core.h"
 
 struct cfg {
@@ -37,6 +38,9 @@ struct cfg {
   uint64_t seed;
   int no_txseq;           /* writes carry no transmission number (rdsend) */
   uint64_t credit;        /* receiver takes at most base + credit blocks (0 = all) */
+  int prod;               /* production traffic: the capacity left for us drops
+                             from cap_gbps to 30-60 Gb/s for 0.3-1.5 s, on
+                             average every 3 s (the international loop, morning) */
 };
 
 struct ev { uint64_t t, b, txseq; };
@@ -75,6 +79,20 @@ static struct result run(const struct cfg *c, int verbose) {
   uint64_t stall = (uint64_t)(c->stall_ms * 1e6), stall_every = (uint64_t)(c->stall_every_ms * 1e6);
   uint64_t qns = (uint64_t)(c->queue_ms * 1e6);
   uint64_t c2from = (uint64_t)(c->cap2_from_s * 1e9), c2to = (uint64_t)(c->cap2_to_s * 1e9);
+  /* production schedule: segments [end, capacity] */
+  enum { NSEG = 4096 };
+  static uint64_t seg_end[NSEG];
+  static double seg_cap[NSEG];
+  int nseg = 0, seg = 0;
+  if (c->prod) {
+    uint64_t ps = 0xC0FFEEull + c->seed, tt = 0;
+    for (nseg = 0; nseg + 1 < NSEG; nseg += 2) {
+      tt += (uint64_t)(-3e9 * log(1 - sr_rand01(&ps)));          /* free, mean 3 s */
+      seg_end[nseg] = tt; seg_cap[nseg] = c->cap_gbps;
+      tt += (uint64_t)((0.3 + 1.2 * sr_rand01(&ps)) * 1e9);       /* busy 0.3-1.5 s */
+      seg_end[nseg + 1] = tt; seg_cap[nseg + 1] = 30 + 30 * sr_rand01(&ps);
+    }
+  }
 
   uint64_t qcap = 8 * nslots + (1u << 20);
   struct ev *q = malloc(qcap * sizeof(*q));
@@ -126,6 +144,11 @@ static struct result run(const struct cfg *c, int verbose) {
     if (t >= wire_free) {
       uint64_t b = sr_tx_pick(&tx);
       double rate = c->rc ? rc.rate_gbps : c->gbps;
+      if (c->rc == 2) {                  /* oracle: knows the capacity one RTT late */
+        uint64_t tl = t > rtt_ns ? t - rtt_ns : 0; int k = 0;
+        while (k + 1 < nseg && tl >= seg_end[k]) k++;
+        rate = seg_cap[k] * 0.98;
+      }
       uint64_t dt = (uint64_t)(block * 8.0 / rate);
       if (dt == 0) dt = 1;
       if (b != UINT64_MAX) {
@@ -134,6 +157,10 @@ static struct result run(const struct cfg *c, int verbose) {
         uint64_t arrive = t + d;
         if (!lost && c->cap_gbps > 0) {
           double capg = (t >= c2from && t < c2to) ? c->cap2_gbps : c->cap_gbps;
+          if (c->prod) {
+            while (seg + 1 < nseg && t >= seg_end[seg]) seg++;
+            capg = seg_cap[seg];
+          }
           uint64_t svc = (uint64_t)(block * 8.0 / capg);
           /* queue full: tail drop. "No buffer" still holds a few blocks
            * (a shaper's burst), otherwise a rate just above the capacity
@@ -170,6 +197,15 @@ static struct result run(const struct cfg *c, int verbose) {
   res.seconds = t / 1e9;
   res.goodput_gbps = nblocks * (double)block * 8 / t;
   double ideal_rate = c->cap_gbps > 0 && c->cap_gbps < c->gbps ? c->cap_gbps : c->gbps;
+  if (c->prod) {                       /* average capacity left for us over the run */
+    double acc = 0; uint64_t prev = 0;
+    for (int i = 0; i < nseg && prev < t; i++) {
+      uint64_t e = seg_end[i] < t ? seg_end[i] : t;
+      acc += seg_cap[i] * (double)(e - prev);
+      prev = e;
+    }
+    ideal_rate = acc / t;
+  }
   res.ideal_gbps = nblocks * (double)block * 8 / (nblocks * block * 8.0 / ideal_rate + d);
   res.retx = tx.tx_retx; res.nack = tx.nack_retx; res.rto = tx.rto_retx;
   res.dropped = drops; res.dups = rx.dups; res.stale = rx.stale; res.skipped = rx.skipped;
@@ -182,7 +218,7 @@ static struct result run(const struct cfg *c, int verbose) {
            c->name, res.goodput_gbps, 100 * res.goodput_gbps / res.ideal_gbps, ideal_rate, res.seconds,
            100.0 * drops / res.sent, (unsigned long)res.retx, (unsigned long)res.nack, (unsigned long)res.rto,
            (unsigned long)res.dups);
-    if (c->rc) printf(", rate %.1f (%lu cuts)", rc.rate_gbps, (unsigned long)rc.decreases);
+    if (c->rc) printf(", rate %.1f (%lu cuts, %lu epochs)", rc.rate_gbps, (unsigned long)rc.decreases, (unsigned long)rc.epochs);
     printf(" %s%s\n", res.ok ? "OK" : "FAIL", stalled ? " (stalled)" : "");
   }
   for (uint64_t i = 0; i < scap; i++) free(sq[i].st);
@@ -256,6 +292,39 @@ int main(int argc, char **argv) {
   c = base("loop 233 ms, 100 ms queue, -A 85", 85, 233, 16, 3.5, 0, 1, 200); c.cap_gbps = 80;
   c.queue_ms = 100; c.rc = 1;
   r = run(&c, 1); fail |= !r.ok;
+  printf("-- production traffic: capacity 80 -> 30-60 Gb/s for 0.3-1.5 s, every ~3 s\n");
+  {
+    double sum = 0;
+    for (int seed = 1; seed <= 5; seed++) {
+      c = base("loop 233 ms, no buffer, -A 85", 85, 233, 16, 3.5, 0, 1, 200); c.cap_gbps = 80;
+      c.rc = 1; c.prod = 1; c.seed = seed;
+      r = run(&c, 1); fail |= !r.ok; sum += r.goodput_gbps / r.ideal_gbps;
+    }
+    printf("production, no buffer: %.1f%% of the capacity left on average\n", 100 * sum / 5);
+    sum = 0;
+    for (int seed = 1; seed <= 5; seed++) {
+      c = base("oracle 1 RTT late, no buffer", 85, 233, 16, 3.5, 0, 1, 200); c.cap_gbps = 80;
+      c.rc = 2; c.prod = 1; c.seed = seed;
+      r = run(&c, 0); sum += r.goodput_gbps / r.ideal_gbps;
+    }
+    printf("production, no buffer, oracle knowing the capacity 1 RTT late: %.1f%%\n", 100 * sum / 5);
+    sum = 0;
+    double loss = 0;
+    for (int seed = 1; seed <= 5; seed++) {
+      c = base("fixed 85, no buffer", 85, 233, 16, 3.5, 0, 1, 200); c.cap_gbps = 80;
+      c.prod = 1; c.seed = seed;
+      r = run(&c, 0); sum += r.goodput_gbps / r.ideal_gbps; loss += (double)r.dropped / r.sent;
+    }
+    printf("production, no buffer, fixed rate 85 (no rate control): %.1f%%, %.1f%% of what it sends lost\n",
+           100 * sum / 5, 100 * loss / 5);
+    sum = 0;
+    for (int seed = 1; seed <= 5; seed++) {
+      c = base("loop 233 ms, 100 ms queue, -A 85", 85, 233, 16, 3.5, 0, 1, 200); c.cap_gbps = 80;
+      c.queue_ms = 100; c.rc = 1; c.prod = 1; c.seed = seed;
+      r = run(&c, 1); fail |= !r.ok; sum += r.goodput_gbps / r.ideal_gbps;
+    }
+    printf("production, 100 ms queue: %.1f%% of the capacity left on average\n", 100 * sum / 5);
+  }
   printf("-- tail: heavy loss at the end of short transfers, 20 seeds\n");
   {
     int bad = 0;
