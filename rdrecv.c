@@ -180,12 +180,37 @@ struct prefault_ctx {
   int stop;                   /* atomic */
   int advise_ok;              /* atomic */
   int touch_fallback;         /* atomic */
+  int err;                    /* atomic: errno of the first failed populate */
+  uint64_t err_offset;        /* where it failed (bytes into the mapping) */
 };
+
+/*
+ * A populate that fails (ENOMEM, EFAULT: no memory for the destination on the
+ * NUMA nodes allowed, or the tmpfs is full) must stop the transfer. Before,
+ * it was ignored: the NIC then wrote into pages that never existed, the
+ * transfer "completed", and the file had holes that read as zeros (28 GiB
+ * into a nearly full NUMA node 0 with numactl -m0: 19 GiB of zeros, with RC
+ * and with UC-SR alike).
+ */
+static void prefault_fail(struct prefault_ctx *pf) {
+  fprintf(stderr, "rdrecv: cannot allocate the destination in memory at %.2f GiB (%s): not enough "
+          "free memory on the NUMA node(s) allowed (numactl -m / --membind) or the tmpfs is full; "
+          "free memory, use a smaller file or numactl --preferred\n",
+          pf->err_offset / 1073741824.0, strerror(pf->err));
+  exit(EXIT_FAILURE);
+}
 
 static void prefault_range(struct prefault_ctx *pf, char *addr, size_t len) {
   if (!__atomic_load_n(&pf->touch_fallback, __ATOMIC_RELAXED) &&
-      madvise(addr, len, MADV_POPULATE_WRITE) != 0 && errno == EINVAL)
-    __atomic_store_n(&pf->touch_fallback, 1, __ATOMIC_RELAXED); /* < 5.14 */
+      madvise(addr, len, MADV_POPULATE_WRITE) != 0) {
+    if (errno == EINVAL) {
+      __atomic_store_n(&pf->touch_fallback, 1, __ATOMIC_RELAXED); /* < 5.14 */
+    } else {
+      int zero = 0, e = errno ? errno : ENOMEM;
+      if (__atomic_compare_exchange_n(&pf->err, &zero, e, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        pf->err_offset = (uint64_t)(addr - pf->base);
+    }
+  }
   if (__atomic_load_n(&pf->touch_fallback, __ATOMIC_RELAXED)) {
     /* Content is overwritten by RDMA anyway; read-modify-write keeps it. */
     for (size_t off = 0; off < len; off += 4096) {
@@ -226,10 +251,12 @@ static void *prefault_worker(void *arg) {
 
 /* Block until chunk `seq` has been prefaulted; returns seconds waited. */
 static double prefault_wait(struct prefault_ctx *pf, uint64_t seq) {
+  if (__atomic_load_n(&pf->err, __ATOMIC_ACQUIRE)) prefault_fail(pf);
   if (__atomic_load_n(&pf->ready[seq], __ATOMIC_ACQUIRE)) return 0.0;
   struct timespec a, b;
   clock_gettime(CLOCK_MONOTONIC, &a);
   while (!__atomic_load_n(&pf->ready[seq], __ATOMIC_ACQUIRE)) sched_yield();
+  if (__atomic_load_n(&pf->err, __ATOMIC_ACQUIRE)) prefault_fail(pf);
   clock_gettime(CLOCK_MONOTONIC, &b);
   return (b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) * 1e-9;
 }
@@ -527,6 +554,7 @@ static uint64_t ucsr_rx_limit(struct ucsr_rx_args *a, uint64_t nblocks, uint64_t
     return lim < nblocks ? lim : nblocks;
   }
   if (a->mode == UCSR_RX_PREFAULT) {
+    if (__atomic_load_n(&a->pf->err, __ATOMIC_ACQUIRE)) prefault_fail(a->pf);
     while (*prefix < a->chunks && __atomic_load_n(&a->pf->ready[*prefix], __ATOMIC_ACQUIRE)) (*prefix)++;
     uint64_t lim = *prefix * bpc;
     return *prefix >= a->chunks || lim > nblocks ? nblocks : lim;
@@ -1075,6 +1103,7 @@ int main(int argc, char *argv[]) {
     if (started == 0) prefault_worker(&pp);
     for (int i = 0; i < started; ++i) pthread_join(th[i], NULL);
     free(pp.ready);
+    if (pp.err) prefault_fail(&pp);
     if (verbose)
       fprintf(stderr, "Populate before pinning: %.3f s (%d threads)%s\n",
               now_sec() - p0, started ? started : 1,
@@ -1563,6 +1592,19 @@ int main(int argc, char *argv[]) {
               (unsigned long long)total_bytes,
               (unsigned long long)params.file_size);
       return EXIT_FAILURE;
+    }
+    /* tmpfs: a page never allocated is a hole and reads as zeros. Every byte
+     * was written by the NIC, so there must be none. */
+    {
+      struct statfs sh;
+      if (fstatfs(fd, &sh) == 0 && sh.f_type == 0x01021994) {
+        off_t hole = lseek(fd, 0, SEEK_HOLE);
+        if (hole >= 0 && (uint64_t)hole < params.file_size) {
+          fprintf(stderr, "rdrecv: the destination has a hole at %.2f GiB: data was lost "
+                  "(destination memory could not be allocated)\n", hole / 1073741824.0);
+          return EXIT_FAILURE;
+        }
+      }
     }
 
     TS("final sentinel received; transfer done");
