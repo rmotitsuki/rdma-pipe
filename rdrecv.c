@@ -42,6 +42,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
+#include <sys/syscall.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <time.h>
@@ -56,6 +57,46 @@
 
 /* TCP is a byte stream: one read()/write() is not guaranteed to transfer
  * an entire control structure. Return 0 only when all bytes are transferred. */
+/*
+ * Memory the destination can get, in bytes: with a strict NUMA binding
+ * (numactl -m / --membind), free plus file cache of the bound nodes;
+ * otherwise MemAvailable. 0 if unknown. A destination that does not fit
+ * made the kernel thrash while pinning it (rdrecv stuck in the kernel,
+ * Ctrl-C ignored) or, with the old code, left holes in the file.
+ */
+static uint64_t meminfo_field(const char *path, const char *name) {
+  FILE *f = fopen(path, "r");
+  char line[256];
+  uint64_t kb = 0;
+  if (!f) return 0;
+  while (fgets(line, sizeof(line), f)) {
+    char *p = strstr(line, name);
+    if (p && sscanf(p + strlen(name), " %lu", &kb) == 1) break;
+  }
+  fclose(f);
+  return kb * 1024;
+}
+
+static uint64_t dest_memory_available(int *bound) {
+  unsigned long mask[16] = {0};
+  int mode = -1;
+  *bound = 0;
+  if (syscall(SYS_get_mempolicy, &mode, mask, (unsigned long)(sizeof(mask) * 8), NULL, 0UL) == 0 &&
+      mode == 2 /* MPOL_BIND */) {
+    uint64_t sum = 0;
+    for (int n = 0; n < (int)(sizeof(mask) * 8); n++) {
+      if (!(mask[n / (8 * sizeof(long))] & (1UL << (n % (8 * sizeof(long)))))) continue;
+      char path[96];
+      snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/meminfo", n);
+      sum += meminfo_field(path, "MemFree:") + meminfo_field(path, "Active(file):") +
+             meminfo_field(path, "Inactive(file):");
+    }
+    *bound = 1;
+    return sum;
+  }
+  return meminfo_field("/proc/meminfo", "MemAvailable:");
+}
+
 static int read_full(int fd, void *buf, size_t len) {
   size_t done = 0;
   while (done < len) {
@@ -1067,6 +1108,24 @@ int main(int argc, char *argv[]) {
    * fit in RAM anyway, and the pinned MR measured 97 Gb/s against 79 Gb/s
    * with ODP + ahead prefault), ODP otherwise.
    */
+  /* The destination lives in memory when it is tmpfs or pinned: check it
+   * fits before touching it. */
+  if (file_map != NULL) {
+    struct statfs sm;
+    int mem_dst = fstatfs(fd, &sm) == 0 && sm.f_type == 0x01021994;
+    const char *o = getenv("RDRECV_ODP");
+    if (o && (strcmp(o, "off") == 0 || strcmp(o, "0") == 0)) mem_dst = 1;
+    int bound = 0;
+    uint64_t avail = mem_dst ? dest_memory_available(&bound) : 0;
+    uint64_t need = (uint64_t)file_map_size + (512ULL << 20);
+    if (avail && need > avail / 10 * 9) {
+      fprintf(stderr, "rdrecv: the destination needs %.1f GiB of memory but only %.1f GiB is available%s; "
+              "free memory, use a smaller file%s\n", need / 1073741824.0, avail / 1073741824.0,
+              bound ? " on the NUMA node(s) it is bound to (numactl -m)" : "",
+              bound ? " or numactl --preferred instead of -m" : "");
+      return EXIT_FAILURE;
+    }
+  }
   int use_odp = file_map != NULL;
   if (file_map != NULL) {
     const char *o = getenv("RDRECV_ODP");
