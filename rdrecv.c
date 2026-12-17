@@ -54,49 +54,10 @@
 #include <infiniband/verbs.h>
 
 #include "ucsr_verbs.h"
+#include "host_mem.h"
 
 /* TCP is a byte stream: one read()/write() is not guaranteed to transfer
  * an entire control structure. Return 0 only when all bytes are transferred. */
-/*
- * Memory the destination can get, in bytes: with a strict NUMA binding
- * (numactl -m / --membind), free plus file cache of the bound nodes;
- * otherwise MemAvailable. 0 if unknown. A destination that does not fit
- * made the kernel thrash while pinning it (rdrecv stuck in the kernel,
- * Ctrl-C ignored) or, with the old code, left holes in the file.
- */
-static uint64_t meminfo_field(const char *path, const char *name) {
-  FILE *f = fopen(path, "r");
-  char line[256];
-  uint64_t kb = 0;
-  if (!f) return 0;
-  while (fgets(line, sizeof(line), f)) {
-    char *p = strstr(line, name);
-    if (p && sscanf(p + strlen(name), " %lu", &kb) == 1) break;
-  }
-  fclose(f);
-  return kb * 1024;
-}
-
-static uint64_t dest_memory_available(int *bound) {
-  unsigned long mask[16] = {0};
-  int mode = -1;
-  *bound = 0;
-  if (syscall(SYS_get_mempolicy, &mode, mask, (unsigned long)(sizeof(mask) * 8), NULL, 0UL) == 0 &&
-      mode == 2 /* MPOL_BIND */) {
-    uint64_t sum = 0;
-    for (int n = 0; n < (int)(sizeof(mask) * 8); n++) {
-      if (!(mask[n / (8 * sizeof(long))] & (1UL << (n % (8 * sizeof(long)))))) continue;
-      char path[96];
-      snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/meminfo", n);
-      sum += meminfo_field(path, "MemFree:") + meminfo_field(path, "Active(file):") +
-             meminfo_field(path, "Inactive(file):");
-    }
-    *bound = 1;
-    return sum;
-  }
-  return meminfo_field("/proc/meminfo", "MemAvailable:");
-}
-
 static int read_full(int fd, void *buf, size_t len) {
   size_t done = 0;
   while (done < len) {
@@ -563,6 +524,7 @@ struct ucsr_rx_args {
   int fd;
   uint64_t wb_lag;
   double *wb_wait;
+  int check_holes;              /* tmpfs mapping: no holes before ACKing the end */
   /* results */
   uint64_t total_bytes;
   double transfer_start, transfer_end;
@@ -595,8 +557,9 @@ static uint64_t ucsr_rx_limit(struct ucsr_rx_args *a, uint64_t nblocks, uint64_t
     return lim < nblocks ? lim : nblocks;
   }
   if (a->mode == UCSR_RX_PREFAULT) {
-    if (__atomic_load_n(&a->pf->err, __ATOMIC_ACQUIRE)) prefault_fail(a->pf);
     while (*prefix < a->chunks && __atomic_load_n(&a->pf->ready[*prefix], __ATOMIC_ACQUIRE)) (*prefix)++;
+    /* after the scan: a chunk whose populate failed is marked ready too */
+    if (__atomic_load_n(&a->pf->err, __ATOMIC_ACQUIRE)) prefault_fail(a->pf);
     uint64_t lim = *prefix * bpc;
     return *prefix >= a->chunks || lim > nblocks ? nblocks : lim;
   }
@@ -609,10 +572,12 @@ static int ucsr_receive(struct ucsr_rx_args *a) {
   uint64_t nblocks = (a->file_size + a->block - 1) / a->block;
   uint64_t nslots = ucsr_window_blocks(a->ring_size, a->buf_size, a->block);
 
-  /* Key over RC, as in the RC transport. */
-  if (wait_cq_completion(a->rccq, a->chan, &wc, a->event_count) != 0 ||
+  /* Key over RC, as in the RC transport (the sender sends it right after
+   * the handshake). */
+  if (ucsr_wait_cq(a->rccq, a->chan, &wc, a->event_count, 120000) != 0 ||
       wc.status != IBV_WC_SUCCESS || wc.opcode != IBV_WC_RECV || wc.wr_id != WR_ID_KEY) {
-    fprintf(stderr, "rdrecv: failed receiving authentication key\n");
+    fprintf(stderr, "rdrecv: failed receiving authentication key%s\n",
+            errno == ETIMEDOUT ? ": nothing from the sender for 120 s" : "");
     return -1;
   }
   if (wc.byte_len != a->keylen + 1 || memcmp(a->key_buf, a->key, a->keylen + 1) != 0) {
@@ -647,6 +612,11 @@ static int ucsr_receive(struct ucsr_rx_args *a) {
   double last_report = now_sec();
   rx.limit = ucsr_rx_limit(a, nblocks, &prefix);
   struct ibv_wc wcs[64];
+  /* Nothing arrives and the receiver is not holding the sender back (its
+   * limit does not move): the sender is gone. Without this the loop would
+   * spin forever (UC and an idle RC queue pair never notice a dead peer). */
+  const uint64_t idle_max = 60000000000ull;
+  uint64_t last_activity = t0, idle_limit = rx.limit;
 
   while (!sentinel && !failed) {
     int n = ibv_poll_cq(a->dcq, 64, wcs);
@@ -659,6 +629,7 @@ static int ucsr_receive(struct ucsr_rx_args *a) {
       sr_rx_on_block(&rx, sr_rx_block_of(&rx, ntohl(wcs[i].imm_data)), 0);
     }
     if (failed) break;
+    if (n > 0) last_activity = ucsr_now_ns();
     consumed += n;
     if (consumed >= 64) {
       if (ucsr_post_data_recvs(a->dqp, consumed)) {
@@ -701,12 +672,27 @@ static int ucsr_receive(struct ucsr_rx_args *a) {
     }
     uint64_t lim = ucsr_rx_limit(a, nblocks, &prefix);
     if (lim > rx.limit) rx.limit = lim;
+    if (rx.limit != idle_limit) { idle_limit = rx.limit; last_activity = ucsr_now_ns(); }
 
     /* Control: send completions, then a status every interval, on a new gap,
      * and right after the last block (the sender then sends the sentinel). */
     int cn = ibv_poll_cq(a->ccq, 64, wcs);
-    for (int i = 0; i < cn; i++) ctrl_inflight--;
+    if (cn < 0) { fprintf(stderr, "rdrecv: ibv_poll_cq control failed\n"); failed = 1; break; }
+    for (int i = 0; i < cn; i++) {
+      if (wcs[i].status != IBV_WC_SUCCESS) {
+        fprintf(stderr, "rdrecv: status send failed: %s\n", ibv_wc_status_str(wcs[i].status));
+        failed = 1; break;
+      }
+      ctrl_inflight--;
+    }
+    if (failed) break;
     uint64_t now = ucsr_now_ns();
+    if (now - last_activity > idle_max) {
+      fprintf(stderr, "rdrecv: nothing from the sender for %.0f s (%llu of %llu blocks received); "
+              "giving up\n", (now - last_activity) / 1e9, (unsigned long long)rx.base,
+              (unsigned long long)nblocks);
+      failed = 1; break;
+    }
     int finished = rx.base >= nblocks;
     int gap = rx.new_gap && now - last_gap >= 1000000;
     int final = finished && !final_sent;
@@ -728,6 +714,7 @@ static int ucsr_receive(struct ucsr_rx_args *a) {
 
     /* RC: key ACK completion, sentinel. */
     int rn = ibv_poll_cq(a->rccq, 4, wcs);
+    if (rn < 0) { fprintf(stderr, "rdrecv: ibv_poll_cq RC failed\n"); failed = 1; break; }
     for (int i = 0; i < rn; i++) {
       if (wcs[i].status != IBV_WC_SUCCESS) {
         fprintf(stderr, "rdrecv: RC completion failed: %s\n", ibv_wc_status_str(wcs[i].status));
@@ -757,6 +744,17 @@ static int ucsr_receive(struct ucsr_rx_args *a) {
     }
   }
 
+  /* tmpfs: a page never allocated is a hole and reads as zeros. Every byte
+   * was written by the NIC, so there must be none; check before the ACK, so
+   * the sender does not report success either. */
+  if (!failed && a->check_holes) {
+    off_t hole = lseek(a->fd, 0, SEEK_HOLE);
+    if (hole >= 0 && (uint64_t)hole < a->file_size) {
+      fprintf(stderr, "rdrecv: the destination has a hole at %.2f GiB: data was lost "
+              "(destination memory could not be allocated)\n", hole / 1073741824.0);
+      failed = 1;
+    }
+  }
   if (!failed) {
     /* ACK the sentinel; the sender waits for it before reporting success. */
     if (ibv_post_send(a->rcqp, &ack_wr, &bad_s)) {
@@ -765,7 +763,7 @@ static int ucsr_receive(struct ucsr_rx_args *a) {
     } else {
       ack_pending++;
       while (ack_pending > 0) {
-        if (wait_cq_completion(a->rccq, a->chan, &wc, a->event_count) != 0 || wc.status != IBV_WC_SUCCESS) {
+        if (ucsr_wait_cq(a->rccq, a->chan, &wc, a->event_count, 30000) != 0 || wc.status != IBV_WC_SUCCESS) {
           fprintf(stderr, "rdrecv: sentinel ACK failed\n");
           failed = 1; break;
         }
@@ -882,9 +880,11 @@ int main(int argc, char *argv[]) {
     return EXIT_FAILURE;
   }
   int ucsr = params.transport == TRANSPORT_UC_SR;
+  /* UC-SR: both sides derive the window (and the status size) from
+   * ring_size, so it must not be adjusted here. */
   if (params.transport > TRANSPORT_UC_SR ||
       (ucsr && (params.file_size == 0 || !ucsr_block_ok(params.block, buf_size) ||
-                params.status_us == 0))) {
+                params.status_us == 0 || params.ring_size != ring_size))) {
     fprintf(stderr, "rdrecv: unsupported transport parameters from the sender "
             "(transport %u, block %u, file size %llu); are both sides the same version?\n",
             params.transport, params.block, (unsigned long long)params.file_size);
@@ -936,7 +936,7 @@ int main(int argc, char *argv[]) {
     }
     file_map_size = (size_t)(data_slots * (uint64_t)buf_size + 2ULL * buf_size);
     if (ftruncate(fd, (off_t)file_map_size) < 0) {
-      fprintf(stderr, "rdrecv: ftruncate destination to %zu bytes failed: %s\\n",
+      fprintf(stderr, "rdrecv: ftruncate destination to %zu bytes failed: %s\n",
               file_map_size, strerror(errno));
       return 1;
     }
@@ -1013,11 +1013,21 @@ int main(int argc, char *argv[]) {
     if (wa_cap < 2) wa_cap = 2;
     if (wa > wa_cap) wa = wa_cap;
     const char *wa_env = getenv("RDRECV_WRITE_AHEAD");
-    if (wa_env && *wa_env) wa = (uint32_t)strtoul(wa_env, NULL, 10);
+    if (wa_env && *wa_env) {
+      char *end = NULL;
+      unsigned long v = strtoul(wa_env, &end, 10);
+      if (*end != '\0' || v > 4096) {
+        fprintf(stderr, "rdrecv: invalid RDRECV_WRITE_AHEAD='%s' (expected 1..4096)\n", wa_env);
+        return EXIT_FAILURE;
+      }
+      wa = (uint32_t)v;
+    }
     if (wa < 1) wa = 1;
     dw_nslots = ring_size + wa;
     TS("direct ring mmap start");
     rdma_buf_size = (size_t)buf_size * (dw_nslots + 2ULL);
+    /* the ring is pinned: it must fit (see host_mem.h) */
+    if (host_memory_check("rdrecv", "the receive ring", rdma_buf_size) != 0) return EXIT_FAILURE;
     rdma_buf = mmap(NULL, rdma_buf_size, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (rdma_buf == MAP_FAILED) {
@@ -1038,7 +1048,7 @@ int main(int argc, char *argv[]) {
     if (verbose) fprintf(stderr, "Receive mode: mmap (NIC writes into the mapped file)\n");
     file_map = mmap(NULL, file_map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (file_map == MAP_FAILED) {
-      fprintf(stderr, "rdrecv: mmap destination '%s' (%zu bytes) failed: %s\\n",
+      fprintf(stderr, "rdrecv: mmap destination '%s' (%zu bytes) failed: %s\n",
               filename, file_map_size, strerror(errno));
       return 1;
     }
@@ -1115,16 +1125,8 @@ int main(int argc, char *argv[]) {
     int mem_dst = fstatfs(fd, &sm) == 0 && sm.f_type == 0x01021994;
     const char *o = getenv("RDRECV_ODP");
     if (o && (strcmp(o, "off") == 0 || strcmp(o, "0") == 0)) mem_dst = 1;
-    int bound = 0;
-    uint64_t avail = mem_dst ? dest_memory_available(&bound) : 0;
-    uint64_t need = (uint64_t)file_map_size + (512ULL << 20);
-    if (avail && need > avail / 10 * 9) {
-      fprintf(stderr, "rdrecv: the destination needs %.1f GiB of memory but only %.1f GiB is available%s; "
-              "free memory, use a smaller file%s\n", need / 1073741824.0, avail / 1073741824.0,
-              bound ? " on the NUMA node(s) it is bound to (numactl -m)" : "",
-              bound ? " or numactl --preferred instead of -m" : "");
+    if (mem_dst && host_memory_check("rdrecv", "the destination", file_map_size) != 0)
       return EXIT_FAILURE;
-    }
   }
   int use_odp = file_map != NULL;
   if (file_map != NULL) {
@@ -1456,6 +1458,7 @@ int main(int argc, char *argv[]) {
     }
 
     if (ucsr) {
+      struct statfs hs;
       struct ucsr_rx_args ua = {
         .verbose = verbose, .pd = pd, .rcqp = qp, .dqp = ucsr_dqp, .cqp = ucsr_cqp,
         .rccq = cq, .dcq = ucsr_dcq, .ccq = ucsr_ccq, .chan = comp_chan, .event_count = &event_count,
@@ -1464,6 +1467,7 @@ int main(int argc, char *argv[]) {
         .block = params.block, .ring_size = ring_size, .chunks = data_slots, .rq_depth = ucsr_rq,
         .status_ns = (uint64_t)params.status_us * 1000ull, .fd = fd,
         .mode = use_odp && pf_mode != PF_OFF ? UCSR_RX_PREFAULT : UCSR_RX_PINNED,
+        .check_holes = fstatfs(fd, &hs) == 0 && hs.f_type == 0x01021994,
         .pf = &pf, .pf_wait = &pf_wait_seconds, .wb_lag = wb_lag, .wb_wait = &wb_wait_seconds,
       };
       if (ucsr_receive(&ua) != 0) return EXIT_FAILURE;
@@ -1966,11 +1970,11 @@ int main(int argc, char *argv[]) {
       sge.length = 1;
       if (ibv_post_send(qp, &send_wr, &bad_send_wr)) { fprintf(stderr, "rdrecv: ibv_post_send failed while sending ACK: %s\n", strerror(errno)); return 6; }
       sge.length = buf_size;
-      if (ibv_get_cq_event(comp_chan, &evt_cq, &cq_ctx)) { fprintf(stderr, "rdrecv: ibv_get_cq_event (ACK send) failed: %s\\n", strerror(errno)); return 7; }
-      if (ibv_req_notify_cq(cq, 0)) { fprintf(stderr, "rdrecv: ibv_req_notify_cq (ACK send) failed: %s\\n", strerror(errno)); return 8; }
+      if (ibv_get_cq_event(comp_chan, &evt_cq, &cq_ctx)) { fprintf(stderr, "rdrecv: ibv_get_cq_event (ACK send) failed: %s\n", strerror(errno)); return 7; }
+      if (ibv_req_notify_cq(cq, 0)) { fprintf(stderr, "rdrecv: ibv_req_notify_cq (ACK send) failed: %s\n", strerror(errno)); return 8; }
       polled = ibv_poll_cq(cq, 1, &wc);
-      if (polled < 1) { fprintf(stderr, "rdrecv: ibv_poll_cq returned %d waiting for ACK completion\\n", polled); return 9; }
-      if (wc.status != IBV_WC_SUCCESS) { fprintf(stderr, "rdrecv: ACK send completion failed: %s (vendor_err=%u)\\n", ibv_wc_status_str(wc.status), wc.vendor_err); return 10; }
+      if (polled < 1) { fprintf(stderr, "rdrecv: ibv_poll_cq returned %d waiting for ACK completion\n", polled); return 9; }
+      if (wc.status != IBV_WC_SUCCESS) { fprintf(stderr, "rdrecv: ACK send completion failed: %s (vendor_err=%u)\n", ibv_wc_status_str(wc.status), wc.vendor_err); return 10; }
       event_count += 2;
 
       if (msgLen <= buf_size) {

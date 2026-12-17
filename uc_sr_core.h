@@ -68,6 +68,18 @@ static inline size_t sr_status_max(uint64_t nslots) {
   return sr_status_size_words(nslots / 64 + 1);
 }
 
+/* A status as received (len bytes) is well formed for a window of nslots
+ * and a transfer of nblocks: 0, else -1 (ignore it). Statuses come from the
+ * peer over the network; a malformed one (a peer of another version, with
+ * another window) must not make the sender read past its buffer. */
+static inline int sr_status_check(const struct sr_status *st, size_t len, uint64_t nslots, uint64_t nblocks) {
+  if (len < offsetof(struct sr_status, bits) || st->magic != SR_STATUS_MAGIC) return -1;
+  if (st->nwords > nslots / 64 + 1 || sr_status_size_words(st->nwords) > len) return -1;
+  if (st->base > st->highest || st->highest > nblocks || st->highest - st->base > nslots) return -1;
+  if (st->nwords != (st->highest - st->base + 63) / 64) return -1;
+  return 0;
+}
+
 /* Round a slot count up to a multiple of 64 (the bitmaps rely on it). */
 static inline uint64_t sr_round_slots(uint64_t n) { return (n + 63) & ~63ull; }
 
@@ -204,6 +216,7 @@ struct sr_tx {
   /* stats */
   uint64_t tx_new, tx_retx, nack_retx, rto_retx, statuses;
   uint64_t retx_hist[4]; /* blocks acked after 1, 2, 3, 4+ transmissions */
+  uint64_t rq_overflow;  /* retransmissions that found the queue full (must stay 0) */
 };
 
 static inline int sr_tx_init(struct sr_tx *tx, uint64_t nblocks, uint64_t nslots,
@@ -232,6 +245,7 @@ static inline void sr_tx_free(struct sr_tx *tx) {
 static inline void sr_tx_queue(struct sr_tx *tx, uint64_t b) {
   uint64_t s = b % tx->nslots;
   if (tx->queued[s]) return;
+  if ((tx->rq_tail + 1) % tx->rq_cap == tx->rq_head) { tx->rq_overflow++; return; }
   tx->queued[s] = 1;
   tx->rq[tx->rq_tail] = b;
   tx->rq_tail = (tx->rq_tail + 1) % tx->rq_cap;
@@ -287,6 +301,7 @@ static inline void sr_tx_count_acked(struct sr_tx *tx, uint64_t from, uint64_t t
 /* Apply a status from the receiver. */
 static inline void sr_tx_on_status(struct sr_tx *tx, const struct sr_status *st, uint64_t now) {
   if (st->magic != SR_STATUS_MAGIC || st->seq <= tx->last_seq) return;
+  if (st->highest > tx->next || st->base > st->highest) return;   /* reports blocks never sent */
   tx->last_seq = st->seq;
   tx->statuses++;
   tx->last_status_ns = now;

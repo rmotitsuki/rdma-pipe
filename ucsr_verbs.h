@@ -16,7 +16,9 @@
 #ifndef UCSR_VERBS_H
 #define UCSR_VERBS_H
 
+#include <errno.h>
 #include <infiniband/verbs.h>
+#include <poll.h>
 #include <stdint.h>
 #include <string.h>
 #include <time.h>
@@ -50,6 +52,34 @@ static inline uint64_t ucsr_now_ns(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+/* One completion from a CQ armed on `chan`, waiting at most timeout_ms
+ * (< 0: forever). -1 with errno ETIMEDOUT when nothing came: a peer that died
+ * (or never answers) must not leave the other side blocked for good, which
+ * the RC queue pair alone does not detect while it is only receiving. */
+static inline int ucsr_wait_cq(struct ibv_cq *cq, struct ibv_comp_channel *chan, struct ibv_wc *wc,
+                               uint32_t *event_count, int64_t timeout_ms) {
+  uint64_t deadline = timeout_ms < 0 ? 0 : ucsr_now_ns() + (uint64_t)timeout_ms * 1000000ull;
+  for (;;) {
+    int n = ibv_poll_cq(cq, 1, wc);
+    if (n == 1) return 0;
+    if (n < 0) { errno = EIO; return -1; }
+    if (timeout_ms >= 0) {
+      uint64_t now = ucsr_now_ns();
+      if (now >= deadline) { errno = ETIMEDOUT; return -1; }
+      struct pollfd p = { .fd = chan->fd, .events = POLLIN };
+      int left = (int)((deadline - now) / 1000000ull) + 1;
+      int r = poll(&p, 1, left);
+      if (r < 0 && errno != EINTR) return -1;
+      if (r <= 0) continue;
+    }
+    struct ibv_cq *ecq = NULL;
+    void *ectx = NULL;
+    if (ibv_get_cq_event(chan, &ecq, &ectx)) return -1;
+    if (event_count) (*event_count)++;
+    if (ibv_req_notify_cq(cq, 0)) return -1;
+  }
 }
 
 /* RESET -> INIT; receive buffers can be posted from INIT on. */

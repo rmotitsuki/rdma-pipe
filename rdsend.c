@@ -56,6 +56,7 @@
 #include <infiniband/verbs.h>
 
 #include "ucsr_verbs.h"
+#include "host_mem.h"
 
 /* TCP is a byte stream: one read()/write() is not guaranteed to transfer
  * an entire control structure. Return 0 only when all bytes are transferred. */
@@ -331,7 +332,15 @@ static int read_chunk(struct reader_ctx *rc, uint64_t chunk_seq, char *slot_buf,
   if (!use_direct &&
       pread_full_or_eof(rc->fd, slot_buf, want, (off_t)offset, &got) != 0)
     return -1;
-  if (got == 0 || got > buf_size) { errno = EIO; return -1; }
+  /* The size was announced to the receiver: a short read means the file
+   * shrank while it was being sent. UC-SR would send stale buffer contents
+   * for the missing part, RC a short chunk; both are wrong. */
+  if (got != want) {
+    fprintf(stderr, "rdsend: the input file changed during the transfer (chunk %llu: read %zu of %zu bytes)\n",
+            (unsigned long long)chunk_seq, got, want);
+    errno = EIO;
+    return -1;
+  }
   *bytes_out = got;
   return 0;
 }
@@ -506,24 +515,6 @@ static double link_gbps_for_socket(int sock, char *ifname, size_t ifname_len) {
   return gbps;
 }
 
-/* Wait for one completion while using the completion channel safely. */
-static int wait_cq_completion(struct ibv_cq *cq,
-                              struct ibv_comp_channel *channel,
-                              struct ibv_wc *wc,
-                              uint32_t *event_count) {
-  for (;;) {
-    int n = ibv_poll_cq(cq, 1, wc);
-    if (n == 1) return 0;
-    if (n < 0) { errno = EIO; return -1; }
-    struct ibv_cq *event_cq = NULL;
-    void *event_ctx = NULL;
-    if (ibv_get_cq_event(channel, &event_cq, &event_ctx)) return -1;
-    (void)event_cq;
-    if (event_count) (*event_count)++;
-    if (ibv_req_notify_cq(cq, 0)) return -1;
-  }
-}
-
 /*
  * UC-SR send loop (RDMA_TRANSPORT=uc-sr). Every block goes out as one UC
  * RDMA WRITE with immediate (the block number) straight to its place in the
@@ -597,6 +588,7 @@ static int ucsr_send(struct ucsr_tx_args *a) {
   tx.last_status_ns = t0;
   struct sr_tx last = tx;
   int failed = 0;
+  uint64_t bad_status = 0;
 
   while (tx.base < nblocks && !failed) {
     uint64_t now = ucsr_now_ns();
@@ -609,7 +601,11 @@ static int ucsr_send(struct ucsr_tx_args *a) {
         failed = 1; break;
       }
       int idx = (int)wc[i].wr_id;
-      sr_tx_on_status(&tx, (struct sr_status *)(a->ctrl + (size_t)idx * a->ctrl_buf), now);
+      struct sr_status *st = (struct sr_status *)(a->ctrl + (size_t)idx * a->ctrl_buf);
+      if (sr_status_check(st, wc[i].byte_len, nslots, nblocks) == 0)
+        sr_tx_on_status(&tx, st, now);
+      else
+        bad_status++;
       if (ucsr_post_ctrl_recv(a, idx)) {
         fprintf(stderr, "rdsend: re-posting status receive failed: %s\n", strerror(errno));
         failed = 1; break;
@@ -742,6 +738,9 @@ static int ucsr_send(struct ucsr_tx_args *a) {
             (unsigned long long)tx.nack_retx, (unsigned long long)tx.rto_retx,
             (unsigned long long)tx.retx_hist[0], (unsigned long long)tx.retx_hist[1],
             (unsigned long long)tx.retx_hist[2], (unsigned long long)tx.retx_hist[3]);
+    if (bad_status || tx.rq_overflow)
+      fprintf(stderr, "UC-SR send: %llu malformed statuses ignored, %llu retransmit queue overflows\n",
+              (unsigned long long)bad_status, (unsigned long long)tx.rq_overflow);
     if (a->adaptive)
       fprintf(stderr, "UC-SR rate control: %llu epochs, %llu cuts, %llu increases; final rate %.1f Gb/s\n",
               (unsigned long long)rc.epochs, (unsigned long long)rc.decreases,
@@ -1084,6 +1083,8 @@ int main(int argc, char *argv[]) {
    * buffer only carries the key and the sentinel (its window can be 8 GiB). */
   if (ucsr && zerocopy) nslots = 1;
   buf_len = (size_t)buf_size * nslots + params.ring_size * 4U;
+  /* the send buffer is pinned: it must fit (see host_mem.h) */
+  if (host_memory_check("rdsend", "the send buffer", buf_len) != 0) return EXIT_FAILURE;
   buf = mmap(NULL, buf_len, PROT_READ | PROT_WRITE,
              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (buf == MAP_FAILED) { fprintf(stderr, "rdsend: mmap of %zu-byte send buffer failed: %s\n", buf_len, strerror(errno)); return 113; }
@@ -1399,8 +1400,11 @@ int main(int argc, char *argv[]) {
     }
     int key_send_done = 0, key_ack_done = 0;
     while (!key_send_done || !key_ack_done) {
-      if (wait_cq_completion(cq, comp_chan, &wc, &event_count) != 0) {
-        fprintf(stderr, "rdsend: waiting for key completion failed: %s\n", strerror(errno));
+      /* UC-SR: the receiver ACKs the key at once; RC keeps waiting (its
+       * receiver first prefaults its window). */
+      if (ucsr_wait_cq(cq, comp_chan, &wc, &event_count, ucsr ? 120000 : -1) != 0) {
+        fprintf(stderr, "rdsend: waiting for the key ACK failed: %s\n",
+                errno == ETIMEDOUT ? "no answer from the receiver for 120 s" : strerror(errno));
         return EXIT_FAILURE;
       }
       if (wc.status != IBV_WC_SUCCESS) {
@@ -1588,9 +1592,18 @@ int main(int argc, char *argv[]) {
       return EXIT_FAILURE;
     }
     int sentinel_send_done = 0, sentinel_ack_done = 0;
+    /* UC-SR: the receiver ACKs the sentinel as soon as it arrives, unless it
+     * found the data bad: do not wait for it forever. */
+    int64_t sentinel_ms = -1;
+    if (ucsr) {
+      sentinel_ms = (int64_t)(20 * ctrl_rtt_ms);
+      if (sentinel_ms < 30000) sentinel_ms = 30000;
+    }
     while (!sentinel_send_done || !sentinel_ack_done) {
-      if (wait_cq_completion(cq, comp_chan, &wc, &event_count) != 0) {
-        fprintf(stderr, "rdsend: waiting for sentinel completion failed: %s\n", strerror(errno));
+      if (ucsr_wait_cq(cq, comp_chan, &wc, &event_count, sentinel_ms) != 0) {
+        fprintf(stderr, "rdsend: waiting for the end-of-transfer ACK failed: %s\n",
+                errno == ETIMEDOUT ? "no answer from the receiver; it may have rejected the data, see its log"
+                                   : strerror(errno));
         return EXIT_FAILURE;
       }
       if (wc.status != IBV_WC_SUCCESS) {

@@ -655,7 +655,8 @@ static int run_sender(struct opts *o, int sock) {
         exit(1);
       }
       int idx = (int)wc[i].wr_id;
-      sr_tx_on_status(&tx, (struct sr_status *)(c.ctrl + idx * c.ctrl_buf), now);
+      struct sr_status *st = (struct sr_status *)(c.ctrl + idx * c.ctrl_buf);
+      if (sr_status_check(st, wc[i].byte_len, p.nslots, p.nblocks) == 0) sr_tx_on_status(&tx, st, now);
       post_ctrl_recv(&c, idx);
     }
     /* send completions */

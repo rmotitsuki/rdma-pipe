@@ -13,7 +13,7 @@ all: $(PROG)
 debug: CFLAGS=-Wall -Werror -g -DDEBUG
 debug: $(PROG)
 
-%.o: %.c uc_sr_core.h ucsr_verbs.h
+%.o: %.c uc_sr_core.h ucsr_verbs.h host_mem.h
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ $<
 
 rdsend: $(OBJS)

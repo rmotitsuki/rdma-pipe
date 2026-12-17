@@ -38,6 +38,9 @@ struct cfg {
   uint64_t seed;
   int no_txseq;           /* writes carry no transmission number (rdsend) */
   uint64_t credit;        /* receiver takes at most base + credit blocks (0 = all) */
+  double out_from_s, out_to_s; /* outage: every write in [from, to) is lost */
+  uint32_t ring_chunk;    /* > 0: receiver ring of chunks of this many blocks, `credit`
+                             blocks deep (direct mode); checks slot reuse order */
   int prod;               /* production traffic: the capacity left for us drops
                              from cap_gbps to 30-60 Gb/s for 0.3-1.5 s, on
                              average every 3 s (the international loop, morning) */
@@ -107,6 +110,12 @@ static struct result run(const struct cfg *c, int verbose) {
   uint64_t wire_free = 0, bfree = 0, bdrops = 0;
   uint64_t limit = (uint64_t)(3600e9), last_progress = 0, progress_base = 0;
   int stalled = 0;
+  uint64_t bad_status = 0, ring_violations = 0;
+  /* direct mode: chunk k lands in ring slot k % R; a write of an older chunk
+   * must never follow one of a newer chunk into the same slot */
+  uint64_t R = c->ring_chunk ? c->credit / c->ring_chunk : 0;
+  uint64_t *slot_chunk = R ? calloc(R, sizeof(uint64_t)) : NULL;   /* 1 + newest chunk sent */
+  if (R) { tx.rx_limit = rx.limit = R * c->ring_chunk; }
   while (rx.base < nblocks && t < limit) {
     /* no progress for 10 s of simulated time: a deadlock */
     if (rx.base != progress_base) { progress_base = rx.base; last_progress = t; }
@@ -114,7 +123,8 @@ static struct result run(const struct cfg *c, int verbose) {
     /* 1. data arrivals */
     while (qh != qt && q[qh].t <= t) {
       sr_rx_on_block(&rx, q[qh].b, c->no_txseq ? 0 : q[qh].txseq);
-      if (c->credit) rx.limit = rx.base + c->credit;
+      if (R) rx.limit = (rx.base / c->ring_chunk + R) * c->ring_chunk;   /* whole chunks on disk */
+      else if (c->credit) rx.limit = rx.base + c->credit;
       qh = (qh + 1) % qcap;
     }
     /* 2. receiver status */
@@ -134,6 +144,7 @@ static struct result run(const struct cfg *c, int verbose) {
     }
     /* 3. status arrivals */
     while (sh != st_ && sq[sh].t <= t) {
+      if (sr_status_check(sq[sh].st, sr_status_size(sq[sh].st), nslots, nblocks) != 0) bad_status++;
       sr_tx_on_status(&tx, sq[sh].st, t);
       sh = (sh + 1) % scap;
     }
@@ -153,7 +164,13 @@ static struct result run(const struct cfg *c, int verbose) {
       if (dt == 0) dt = 1;
       if (b != UINT64_MAX) {
         uint64_t txseq = sr_tx_sent(&tx, b, t);
+        if (R) {
+          uint64_t k = b / c->ring_chunk, s = k % R;
+          if (k + 1 < slot_chunk[s]) ring_violations++;
+          if (k + 1 > slot_chunk[s]) slot_chunk[s] = k + 1;
+        }
         int lost = sr_loss_drop(&l);
+        if (!lost && t >= (uint64_t)(c->out_from_s * 1e9) && t < (uint64_t)(c->out_to_s * 1e9)) { lost = 1; bdrops++; }
         uint64_t arrive = t + d;
         if (!lost && c->cap_gbps > 0) {
           double capg = (t >= c2from && t < c2to) ? c->cap2_gbps : c->cap_gbps;
@@ -211,18 +228,23 @@ static struct result run(const struct cfg *c, int verbose) {
   res.dropped = drops; res.dups = rx.dups; res.stale = rx.stale; res.skipped = rx.skipped;
   res.sent = tx.tx_new + tx.tx_retx;
   res.final_rate = rc.rate_gbps; res.decreases = rc.decreases;
-  res.ok = tx.next <= (c->credit ? rx.limit : nblocks) && rx.base == nblocks && rx.dups == 0 && rx.reordered == 0 && rx.received == nblocks && tx.base == nblocks &&
-           rx.skipped <= drops && !stalled;
+  res.ok = tx.next <= (c->credit ? (rx.limit > nblocks ? nblocks : rx.limit) : nblocks) && rx.base == nblocks && rx.dups == 0 && rx.reordered == 0 && rx.received == nblocks && tx.base == nblocks &&
+           rx.skipped <= drops && !stalled && tx.rq_overflow == 0 &&
+           bad_status == 0 && ring_violations == 0;
   if (verbose) {
     printf("%-34s goodput %6.2f Gb/s (%5.1f%% of %.0f) %5.1f s, loss %6.3f%%, retx %lu (nack %lu rto %lu), dups %lu",
            c->name, res.goodput_gbps, 100 * res.goodput_gbps / res.ideal_gbps, ideal_rate, res.seconds,
            100.0 * drops / res.sent, (unsigned long)res.retx, (unsigned long)res.nack, (unsigned long)res.rto,
            (unsigned long)res.dups);
     if (c->rc) printf(", rate %.1f (%lu cuts, %lu epochs)", rc.rate_gbps, (unsigned long)rc.decreases, (unsigned long)rc.epochs);
-    printf(" %s%s\n", res.ok ? "OK" : "FAIL", stalled ? " (stalled)" : "");
+    printf(" %s%s%s\n", res.ok ? "OK" : "FAIL", stalled ? " (stalled)" : "",
+           tx.rq_overflow ? " (retransmit queue overflowed)" : "");
+    if (bad_status || ring_violations)
+      printf("  %lu statuses failed sr_status_check, %lu writes into a reused ring slot\n",
+             (unsigned long)bad_status, (unsigned long)ring_violations);
   }
   for (uint64_t i = 0; i < scap; i++) free(sq[i].st);
-  sr_rx_free(&rx); sr_tx_free(&tx); free(q); free(sq);
+  sr_rx_free(&rx); sr_tx_free(&tx); free(q); free(sq); free(slot_chunk);
   return res;
 }
 
@@ -366,6 +388,43 @@ int main(int argc, char **argv) {
     printf("tail stress, header-less: %d of 20 seeds failed\n", bad);
     fail |= bad != 0;
   }
+
+  /* rdrecv direct mode: a ring of 32 MiB chunks written to disk; a slot
+   * takes chunk k + R only once chunk k is on disk */
+  printf("-- receiver ring (direct mode): slot reuse order\n");
+  c = base("ring 16 x 2048 blocks, 1e-2 x 16, header-less", 60, 146, 16, 3, 1e-2, 16, 10); c.no_txseq = 1;
+  c.ring_chunk = 2048; c.credit = 16 * 2048;
+  r = run(&c, 1); fail |= !r.ok;
+  c = base("ring 4 x 64 blocks, 5e-2 x 64, outage", 90, 0.11, 16, 0, 5e-2, 64, 1); c.window_mib = 64;
+  c.no_txseq = 1; c.ring_chunk = 64; c.credit = 4 * 64; c.out_from_s = 0.02; c.out_to_s = 0.05;
+  r = run(&c, 1); fail |= !r.ok;
+  {
+    /* malformed statuses are refused */
+    uint64_t ns = 128, nb = 1000;
+    struct sr_status *st = calloc(1, sr_status_max(ns));
+    st->magic = SR_STATUS_MAGIC; st->base = 10; st->highest = 75; st->nwords = 2;
+    int ok = sr_status_check(st, sr_status_size(st), ns, nb) == 0;
+    ok &= sr_status_check(st, sr_status_size(st) - 8, ns, nb) != 0;   /* truncated */
+    st->nwords = 3; ok &= sr_status_check(st, sr_status_max(ns), ns, nb) != 0;
+    st->nwords = 2; st->highest = 200; ok &= sr_status_check(st, sr_status_max(ns), ns, nb) != 0;
+    st->highest = 5; ok &= sr_status_check(st, sr_status_max(ns), ns, nb) != 0;
+    st->highest = 1001; st->base = 990; st->nwords = 1; ok &= sr_status_check(st, sr_status_max(ns), ns, nb) != 0;
+    st->nwords = 1u << 30; ok &= sr_status_check(st, sr_status_max(ns), ns, nb) != 0;
+    st->magic = 0; st->nwords = 0; st->base = st->highest = 0; ok &= sr_status_check(st, sr_status_max(ns), ns, nb) != 0;
+    free(st);
+    printf("malformed statuses: %s\n", ok ? "refused OK" : "FAIL");
+    fail |= !ok;
+  }
+
+  printf("-- outage: every write lost for 2 s (production traffic takes the whole class)\n");
+  c = base("loop 233 ms, outage 2 s, rate ctl", 85, 233, 16, 3.5, 1e-3, 1, 60); c.cap_gbps = 80;
+  c.rc = 1; c.out_from_s = 2; c.out_to_s = 4;
+  r = run(&c, 1); fail |= !r.ok;
+  c.name = "loop 233 ms, outage 2 s, header-less"; c.no_txseq = 1;
+  r = run(&c, 1); fail |= !r.ok;
+  c = base("lab, outage 1 s, 1e-2, header-less", 90, 0.11, 16, 0, 1e-2, 1, 20); c.window_mib = 256;
+  c.status_ms = 5; c.out_from_s = 0.5; c.out_to_s = 1.5; c.no_txseq = 1;
+  r = run(&c, 1); fail |= !r.ok;
 
   printf(fail ? "FAILED\n" : "all scenarios delivered every block exactly once\n");
   return fail;

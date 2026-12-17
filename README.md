@@ -197,6 +197,15 @@ side at 75 Gb/s with 16 KiB blocks); the loss rule assumes the path does not
 reorder (the benchmark's receiver counts reordering); with `RDRECV_PREFAULT=off`
 on an ODP destination, page faults drop blocks, which are then resent.
 
+Failures end both sides instead of hanging: the sender gives up when no
+status arrives for max(5 s, 20 RTT); the receiver when nothing arrives for
+60 s while it is not holding the sender back; the key and end-of-transfer
+ACKs are awaited at most 120 s / max(30 s, 20 RTT). Pinned buffers (send
+buffer, direct-mode ring, tmpfs destination) are checked against the memory
+the process may use (the bound NUMA nodes under `numactl -m`) before they are
+allocated, and a tmpfs destination is checked for holes before the
+end-of-transfer ACK, so the sender fails too if data was lost.
+
 With `-v`, both sides report the same transfer interval (from key
 verification to the end-of-stream sentinel); the receiver additionally
 reports setup, writeback backpressure, prefault stall, finalization
