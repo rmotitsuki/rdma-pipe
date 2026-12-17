@@ -170,6 +170,9 @@ struct sr_tx {
   uint64_t txmask;
   uint64_t delay_ns;    /* age of seen_txseq when its status arrived: RTT + queueing + up to one interval */
   uint64_t delay_min_ns, delay_max_ns;  /* since the caller last reset them */
+  /* loss measurement for rate control: losses of transmissions numbered
+   * [meas_lo, meas_hi) */
+  uint64_t meas_lo, meas_hi, meas_lost;
   uint32_t *tx_count;   /* per slot */
   uint8_t *queued;      /* per slot: in the retransmit queue */
   uint64_t *rq;         /* retransmit queue (ring of block numbers) */
@@ -193,6 +196,7 @@ static inline int sr_tx_init(struct sr_tx *tx, uint64_t nblocks, uint64_t nslots
   tx->txmask = (1ull << 22) - 1;   /* 4 M transmissions in flight at most */
   tx->txsend = calloc(tx->txmask + 1, sizeof(uint64_t));
   tx->delay_min_ns = UINT64_MAX;
+  tx->meas_lo = tx->meas_hi = 1;
   tx->tx_count = calloc(nslots, sizeof(uint32_t));
   tx->queued = calloc(nslots, 1);
   tx->rq = calloc(tx->rq_cap, sizeof(uint64_t));
@@ -242,6 +246,11 @@ static inline uint64_t sr_tx_sent(struct sr_tx *tx, uint64_t b, uint64_t now) {
   return tx->txseq;
 }
 
+/* A transmission found lost: count it for the rate-control measurement. */
+static inline void sr_tx_note_loss(struct sr_tx *tx, uint64_t txseq) {
+  if (txseq >= tx->meas_lo && txseq < tx->meas_hi) tx->meas_lost++;
+}
+
 static inline void sr_tx_count_acked(struct sr_tx *tx, uint64_t from, uint64_t to) {
   for (uint64_t b = from; b < to; b++) {
     uint32_t c = tx->tx_count[b % tx->nslots];
@@ -278,6 +287,7 @@ static inline void sr_tx_on_status(struct sr_tx *tx, const struct sr_status *st,
       if (b < tx->base || b >= tx->next) continue;
       uint64_t s = b % tx->nslots;
       if (!tx->queued[s] && tx->last_txseq[s] < st->txseq) {   /* a later write arrived */
+        sr_tx_note_loss(tx, tx->last_txseq[s]);
         sr_tx_queue(tx, b);
         tx->nack_retx++;
       }
@@ -298,11 +308,113 @@ static inline void sr_tx_rto_scan(struct sr_tx *tx, uint64_t now) {
     uint64_t s = b % tx->nslots;
     if (tx->last_txseq[s] > tx->seen_txseq && now - tx->last_send[s] >= tx->rto_ns &&
         !tx->queued[s]) {
+      sr_tx_note_loss(tx, tx->last_txseq[s]);
       sr_tx_queue(tx, b);
       tx->rto_retx++;
     }
   }
   tx->seen_moved_ns = now;
+}
+
+/* ------------------------------------------------------------------ */
+/* Rate control                                                        */
+/* ------------------------------------------------------------------ */
+/*
+ * AIMD on the sender's own loss rate. The path gives no other signal: the
+ * low-priority class has no buffer and no ECN, so above its share the router
+ * just drops our packets.
+ *
+ * Time is cut into epochs of epoch_ns (about one RTT, at least a few status
+ * intervals). An epoch is the range of transmission numbers sent during it.
+ * Once the receiver has seen a transmission sent after the epoch, every loss
+ * in it is known (sr_tx_note_loss), and the epoch is judged:
+ *   loss > hi   decrease to the rate that got through in the epoch,
+ *               (sent - lost) / duration, minus a small margin: offering 90
+ *               into 80 loses 11% and lands at ~78 in one step; never by
+ *               more than half per epoch (an epoch where the window held the
+ *               sender back sent little);
+ *   loss < lo   increase by step_gbps (1% of the ceiling), doubled after
+ *               each clean epoch in a row up to 10% of the ceiling, so the
+ *               rate comes back quickly after production traffic leaves;
+ *   otherwise   hold.
+ * The next epoch starts when the previous one is judged, so a decrease is
+ * never judged on traffic sent before it (one decrease per round trip).
+ * Losses not caused by congestion (random loss above hi) also decrease the
+ * rate; min_gbps is the floor.
+ */
+struct sr_rc {
+  double rate_gbps, max_gbps, min_gbps, step_gbps;
+  int clean;                  /* clean epochs in a row */
+  double lo, hi, margin;
+  uint64_t epoch_ns, judge_timeout_ns;
+  uint32_t block;
+  int state;                  /* 0 measuring, 1 waiting for the verdict */
+  uint64_t t_open, t_close;
+  /* last verdict, for logs */
+  double last_loss, last_delivered_gbps;
+  uint64_t epochs, decreases, increases;
+};
+
+static inline void sr_rc_init(struct sr_rc *rc, double max_gbps, double min_gbps, uint32_t block,
+                              uint64_t epoch_ns, uint64_t judge_timeout_ns) {
+  memset(rc, 0, sizeof(*rc));
+  rc->rate_gbps = rc->max_gbps = max_gbps;
+  rc->min_gbps = min_gbps;
+  rc->step_gbps = max_gbps / 100;
+  rc->lo = 0.005;
+  rc->hi = 0.02;
+  rc->margin = 0.02;
+  rc->block = block;
+  rc->epoch_ns = epoch_ns;
+  rc->judge_timeout_ns = judge_timeout_ns;
+}
+
+static inline void sr_rc_open(struct sr_rc *rc, struct sr_tx *tx, uint64_t now) {
+  tx->meas_lo = tx->txseq + 1;
+  tx->meas_hi = UINT64_MAX;
+  tx->meas_lost = 0;
+  rc->t_open = now;
+  rc->state = 0;
+}
+
+/* Call often (every loop pass and after statuses). */
+static inline void sr_rc_tick(struct sr_rc *rc, struct sr_tx *tx, uint64_t now) {
+  if (rc->state == 0) {
+    if (rc->t_open == 0) { sr_rc_open(rc, tx, now); return; }
+    if (now - rc->t_open < rc->epoch_ns) return;
+    if (tx->txseq + 1 - tx->meas_lo < 64) return;   /* too few transmissions to judge yet */
+    tx->meas_hi = tx->txseq + 1;
+    rc->t_close = now;
+    rc->state = 1;
+  }
+  /* verdict once a later transmission arrived (or after a timeout, when the
+   * window is full and nothing later was sent) */
+  if (tx->seen_txseq < tx->meas_hi && now - rc->t_close < rc->judge_timeout_ns) return;
+  uint64_t n = tx->meas_hi - tx->meas_lo;
+  double loss = (double)tx->meas_lost / n;
+  double secs = (rc->t_close - rc->t_open) / 1e9;
+  double delivered = (n - tx->meas_lost) * (double)rc->block * 8 / secs / 1e9;
+  rc->last_loss = loss;
+  rc->last_delivered_gbps = delivered;
+  rc->epochs++;
+  if (loss > rc->hi) {
+    double r = delivered * (1 - rc->margin);
+    if (r < rc->rate_gbps / 2) r = rc->rate_gbps / 2;
+    if (r < rc->rate_gbps) rc->rate_gbps = r;
+    if (rc->rate_gbps < rc->min_gbps) rc->rate_gbps = rc->min_gbps;
+    rc->decreases++;
+    rc->clean = 0;
+  } else if (loss < rc->lo) {
+    double step = rc->step_gbps * (double)(1u << (rc->clean < 4 ? rc->clean : 4));
+    if (step > rc->max_gbps / 10) step = rc->max_gbps / 10;
+    rc->rate_gbps += step;
+    rc->clean++;
+    if (rc->rate_gbps > rc->max_gbps) rc->rate_gbps = rc->max_gbps;
+    rc->increases++;
+  } else {
+    rc->clean = 0;
+  }
+  sr_rc_open(rc, tx, now);
 }
 
 /* ------------------------------------------------------------------ */

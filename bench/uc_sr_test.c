@@ -1,7 +1,13 @@
 /*
- * uc_sr_test.c - runs the uc_sr_core.h state machine over a simulated link
- * (fixed rate, fixed one-way delay, simulated loss) and checks that every
- * block arrives exactly once. No RDMA hardware needed.
+ * uc_sr_test.c - runs the uc_sr_core.h state machine over a simulated path
+ * and checks that every block arrives exactly once. No RDMA hardware needed.
+ *
+ * The path: the sender paces blocks at its rate (fixed, or set by the rate
+ * controller), random loss (optional), then an optional bottleneck (a shaper
+ * of cap_gbps with a FIFO of queue_ms that drops when full; queue_ms 0 = no
+ * buffer, like the low-priority class on the SC circuit), then a fixed
+ * one-way delay. Statuses go back over a control channel that can lose and
+ * stall them.
  *
  *   ./uc_sr_test                      # built-in scenarios, exits 1 on failure
  *   ./uc_sr_test GBPS RTT_MS BLOCK_KIB WINDOW_BDP LOSS BURST GIB
@@ -11,55 +17,72 @@
 #include <stdint.h>
 #include "uc_sr_core.h"
 
+struct cfg {
+  const char *name;
+  double gbps;            /* sender line rate (and rate-control ceiling) */
+  double rtt_ms;
+  uint32_t block;
+  double window_bdp;      /* window in BDPs at gbps, unless window_mib */
+  double window_mib;
+  double loss;
+  uint32_t burst;
+  double gib;
+  double status_ms;
+  /* control channel */
+  double ctrl_loss, stall_ms, stall_every_ms;
+  /* bottleneck */
+  double cap_gbps, queue_ms;
+  double cap2_gbps, cap2_from_s, cap2_to_s;   /* capacity cap2 during [from, to) */
+  int rc;                 /* rate control on */
+};
+
 struct ev { uint64_t t, b, txseq; };
 struct sv { uint64_t t; struct sr_status *st; };
 
 struct result {
-  double goodput_gbps, ideal_gbps, seconds;
-  uint64_t retx, nack, rto, dropped, dups, stale, skipped;
+  double goodput_gbps, ideal_gbps, seconds, final_rate;
+  uint64_t retx, nack, rto, dropped, dups, stale, skipped, sent, decreases;
   int ok;
 };
 
-/* Control channel impairments: statuses lost with probability ctrl_loss;
- * every stall_every_ms the channel stops for stall_ms and then delivers the
- * backlog late (what a retransmitting RC control QP did in the lab). */
-static double ctrl_loss, stall_ms, stall_every_ms;
-
-static struct result run(double gbps, double rtt_ms, uint32_t block, double window_bdp,
-                         double loss, uint32_t burst, double gib, double status_ms, int verbose) {
+static struct result run(const struct cfg *c, int verbose) {
   struct result res = {0};
-  uint64_t nblocks = (uint64_t)(gib * (1ull << 30)) / block;
-  double bdp_bytes = gbps * 1e9 / 8 * rtt_ms / 1e3;
-  uint64_t nslots = sr_round_slots((uint64_t)(window_bdp * bdp_bytes / block));
+  uint32_t block = c->block;
+  uint64_t nblocks = (uint64_t)(c->gib * (1ull << 30)) / block;
+  double bdp_bytes = c->gbps * 1e9 / 8 * c->rtt_ms / 1e3;
+  double wbytes = c->window_mib > 0 ? c->window_mib * (1 << 20) : c->window_bdp * bdp_bytes;
+  uint64_t nslots = sr_round_slots((uint64_t)(wbytes / block));
   if (nslots < 64) nslots = 64;
-  uint64_t dt = (uint64_t)(block * 8.0 / gbps);             /* ns on the wire per block */
-  if (dt == 0) dt = 1;
-  uint64_t d = (uint64_t)(rtt_ms * 1e6 / 2);                /* one-way delay, ns */
-  uint64_t interval = (uint64_t)(status_ms * 1e6);
+  uint64_t d = (uint64_t)(c->rtt_ms * 1e6 / 2);             /* one-way delay, ns */
+  uint64_t interval = (uint64_t)(c->status_ms * 1e6);
+  uint64_t rtt_ns = (uint64_t)(c->rtt_ms * 1e6);
 
   struct sr_rx rx;
   struct sr_tx tx;
-  struct sr_loss l;
+  struct sr_loss l, cl;
+  struct sr_rc rc;
   sr_rx_init(&rx, nblocks, nslots);
-  uint64_t rtt_ns = (uint64_t)(rtt_ms * 1e6);
-  sr_tx_init(&tx, nblocks, nslots, 2 * rtt_ns + 4 * interval);
-  sr_loss_init(&l, loss, burst, 12345);
-  struct sr_loss cl;
-  sr_loss_init(&cl, ctrl_loss, 1, 777);
-  uint64_t stall = (uint64_t)(stall_ms * 1e6), stall_every = (uint64_t)(stall_every_ms * 1e6);
+  uint64_t rto = 2 * rtt_ns + 4 * interval;
+  sr_tx_init(&tx, nblocks, nslots, rto);
+  sr_loss_init(&l, c->loss, c->burst, 12345);
+  sr_loss_init(&cl, c->ctrl_loss, 1, 777);
+  uint64_t epoch = rtt_ns > 4 * interval ? rtt_ns : 4 * interval;
+  sr_rc_init(&rc, c->gbps, 1, block, epoch, 1000000000ull + 4 * rtt_ns);
+  uint64_t stall = (uint64_t)(c->stall_ms * 1e6), stall_every = (uint64_t)(c->stall_every_ms * 1e6);
+  uint64_t qns = (uint64_t)(c->queue_ms * 1e6);
+  uint64_t c2from = (uint64_t)(c->cap2_from_s * 1e9), c2to = (uint64_t)(c->cap2_to_s * 1e9);
 
-  uint64_t qcap = 4 * nslots + 1024;
+  uint64_t qcap = 8 * nslots + (1u << 20);
   struct ev *q = malloc(qcap * sizeof(*q));
   uint64_t qh = 0, qt = 0;
-  /* statuses in flight: at most one per ms plus one per interval over an RTT */
-  uint64_t scap = (uint64_t)(rtt_ms + 16 + stall_ms) * 2 + 64;
+  uint64_t scap = (uint64_t)(c->rtt_ms + 16 + c->stall_ms + c->queue_ms) * 2 + 64;
   struct sv *sq = malloc(scap * sizeof(*sq));
   size_t smax = sr_status_max(nslots);
   for (uint64_t i = 0; i < scap; i++) sq[i].st = malloc(smax);
   uint64_t sh = 0, st_ = 0;
 
   uint64_t t = 0, next_status = interval, last_gap_status = 0, next_rto = interval;
-  uint64_t wire_free = 0;
+  uint64_t wire_free = 0, bfree = 0, bdrops = 0;
   uint64_t limit = (uint64_t)(3600e9);
   while (rx.base < nblocks && t < limit) {
     /* 1. data arrivals */
@@ -87,23 +110,43 @@ static struct result run(double gbps, double rtt_ms, uint32_t block, double wind
       sr_tx_on_status(&tx, sq[sh].st, t);
       sh = (sh + 1) % scap;
     }
-    /* 4. timeout scan */
+    /* 4. timeout scan, rate control */
     if (t >= next_rto) { sr_tx_rto_scan(&tx, t); next_rto = t + interval; }
+    if (c->rc) sr_rc_tick(&rc, &tx, t);
     /* 5. sender */
     if (t >= wire_free) {
       uint64_t b = sr_tx_pick(&tx);
+      double rate = c->rc ? rc.rate_gbps : c->gbps;
+      uint64_t dt = (uint64_t)(block * 8.0 / rate);
+      if (dt == 0) dt = 1;
       if (b != UINT64_MAX) {
         uint64_t txseq = sr_tx_sent(&tx, b, t);
-        if (!sr_loss_drop(&l)) {
-          q[qt].t = t + d; q[qt].b = b; q[qt].txseq = txseq;
+        int lost = sr_loss_drop(&l);
+        uint64_t arrive = t + d;
+        if (!lost && c->cap_gbps > 0) {
+          double capg = (t >= c2from && t < c2to) ? c->cap2_gbps : c->cap_gbps;
+          uint64_t svc = (uint64_t)(block * 8.0 / capg);
+          /* queue full: tail drop. "No buffer" still holds a few blocks
+           * (a shaper's burst), otherwise a rate just above the capacity
+           * would lose every other block. */
+          uint64_t qmax = qns > 4 * svc ? qns : 4 * svc;
+          if (bfree > t + qmax) { lost = 1; bdrops++; }
+          else {
+            uint64_t dep = (bfree > t ? bfree : t) + svc;
+            bfree = dep;
+            arrive = dep + d;
+          }
+        }
+        if (!lost) {
+          if ((qt + 1) % qcap == qh) { fprintf(stderr, "data ring full\n"); exit(2); }
+          q[qt].t = arrive; q[qt].b = b; q[qt].txseq = txseq;
           qt = (qt + 1) % qcap;
         }
         wire_free = t + dt;
       }
     }
     /* advance to the next interesting time */
-    uint64_t nt = UINT64_MAX;
-    if (wire_free > t) nt = wire_free; else nt = t + dt;
+    uint64_t nt = wire_free > t ? wire_free : t + 1000;
     if (qh != qt && q[qh].t < nt) nt = q[qh].t;
     if (sh != st_ && sq[sh].t < nt) nt = sq[sh].t;
     if (next_status < nt) nt = next_status;
@@ -114,57 +157,90 @@ static struct result run(double gbps, double rtt_ms, uint32_t block, double wind
   sr_rx_status(&rx, sq[st_].st);
   sr_tx_on_status(&tx, sq[st_].st, t + d);
 
+  uint64_t drops = l.dropped + bdrops;
   res.seconds = t / 1e9;
   res.goodput_gbps = nblocks * (double)block * 8 / t;
-  res.ideal_gbps = nblocks * (double)block * 8 / (nblocks * dt + d);
+  double ideal_rate = c->cap_gbps > 0 && c->cap_gbps < c->gbps ? c->cap_gbps : c->gbps;
+  res.ideal_gbps = nblocks * (double)block * 8 / (nblocks * block * 8.0 / ideal_rate + d);
   res.retx = tx.tx_retx; res.nack = tx.nack_retx; res.rto = tx.rto_retx;
-  res.dropped = l.dropped; res.dups = rx.dups; res.stale = rx.stale; res.skipped = rx.skipped;
-  res.ok = rx.base == nblocks && rx.dups == 0 && rx.received == nblocks && tx.base == nblocks && rx.skipped <= l.dropped;
-  if (verbose)
-    printf("%5.1f Gb/s %4.0f ms blk %3u KiB win %.1fxBDP (%lu slots) loss %.0e burst %2u %5.1f GiB: "
-           "goodput %5.2f Gb/s (%5.1f%% of ideal %.2f) retx %lu (nack %lu rto %lu) drops %lu seen %lu dups %lu %s\n",
-           gbps, rtt_ms, block / 1024, window_bdp, (unsigned long)nslots, loss, burst, gib,
-           res.goodput_gbps, 100 * res.goodput_gbps / res.ideal_gbps, res.ideal_gbps,
-           (unsigned long)res.retx, (unsigned long)res.nack, (unsigned long)res.rto,
-           (unsigned long)res.dropped, (unsigned long)res.skipped, (unsigned long)res.dups, res.ok ? "OK" : "FAIL");
+  res.dropped = drops; res.dups = rx.dups; res.stale = rx.stale; res.skipped = rx.skipped;
+  res.sent = tx.tx_new + tx.tx_retx;
+  res.final_rate = rc.rate_gbps; res.decreases = rc.decreases;
+  res.ok = rx.base == nblocks && rx.dups == 0 && rx.received == nblocks && tx.base == nblocks &&
+           rx.skipped <= drops;
+  if (verbose) {
+    printf("%-34s goodput %6.2f Gb/s (%5.1f%% of %.0f) %5.1f s, loss %6.3f%%, retx %lu (nack %lu rto %lu), dups %lu",
+           c->name, res.goodput_gbps, 100 * res.goodput_gbps / res.ideal_gbps, ideal_rate, res.seconds,
+           100.0 * drops / res.sent, (unsigned long)res.retx, (unsigned long)res.nack, (unsigned long)res.rto,
+           (unsigned long)res.dups);
+    if (c->rc) printf(", rate %.1f (%lu cuts)", rc.rate_gbps, (unsigned long)rc.decreases);
+    printf(" %s\n", res.ok ? "OK" : "FAIL");
+  }
   for (uint64_t i = 0; i < scap; i++) free(sq[i].st);
   sr_rx_free(&rx); sr_tx_free(&tx); free(q); free(sq);
   return res;
 }
 
+static struct cfg base(const char *name, double gbps, double rtt_ms, uint32_t block_kib, double window_bdp,
+                       double loss, uint32_t burst, double gib) {
+  struct cfg c = { .name = name, .gbps = gbps, .rtt_ms = rtt_ms, .block = block_kib * 1024,
+                   .window_bdp = window_bdp, .loss = loss, .burst = burst, .gib = gib, .status_ms = 5 };
+  return c;
+}
+
 int main(int argc, char **argv) {
   if (argc == 8) {
-    struct result r = run(atof(argv[1]), atof(argv[2]), atoi(argv[3]) * 1024, atof(argv[4]),
-                          atof(argv[5]), atoi(argv[6]), atof(argv[7]), 5, 1);
-    return r.ok ? 0 : 1;
+    struct cfg c = base("custom", atof(argv[1]), atof(argv[2]), atoi(argv[3]), atof(argv[4]),
+                        atof(argv[5]), atoi(argv[6]), atof(argv[7]));
+    return run(&c, 1).ok ? 0 : 1;
   }
   int fail = 0;
   struct result r;
-  /* no loss: no retransmissions, near ideal */
-  r = run(60, 146, 16384, 3, 0, 1, 10, 5, 1);
-  fail |= !r.ok || r.retx != 0;
-  /* random loss */
-  r = run(60, 146, 16384, 3, 1e-3, 1, 10, 5, 1); fail |= !r.ok;
-  r = run(60, 146, 16384, 3, 1e-2, 1, 10, 5, 1); fail |= !r.ok;
-  r = run(60, 146, 16384, 3, 1e-2, 1, 100, 5, 1); fail |= !r.ok;
-  r = run(60, 146, 4096, 3, 1e-2, 1, 10, 5, 1);   fail |= !r.ok;
-  /* bursts */
-  r = run(60, 146, 16384, 3, 1e-2, 16, 10, 5, 1); fail |= !r.ok;
-  r = run(60, 146, 16384, 4, 5e-2, 64, 10, 5, 1); fail |= !r.ok;
-  /* small window: correctness when the window limits */
-  r = run(60, 146, 16384, 0.5, 1e-2, 1, 2, 5, 1); fail |= !r.ok;
-  /* lab-like: LAN RTT, window much longer than the status interval, slow statuses */
-  r = run(90, 0.11, 16384, 200, 0, 1, 10, 20, 1);    fail |= !r.ok || r.retx != 0;
-  r = run(90, 0.11, 16384, 200, 1e-3, 1, 10, 20, 1); fail |= !r.ok;
-  /* heavy loss, tiny window, LAN RTT */
-  r = run(100, 0.1, 16384, 2, 0.2, 4, 1, 1, 1);  fail |= !r.ok;
-  /* lab run 3: data loss and a bad control channel (half the statuses lost,
-   * the rest stalled 70 ms out of every 100 ms and delivered late) */
-  ctrl_loss = 0.5; stall_ms = 70; stall_every_ms = 100;
-  printf("control channel: 50%% of statuses lost, stalls of 70 ms every 100 ms\n");
-  r = run(90, 0.11, 16384, 200, 1e-2, 8, 10, 5, 1);  fail |= !r.ok || r.dups != 0;
-  r = run(60, 146, 16384, 3, 1e-2, 1, 10, 5, 1);     fail |= !r.ok || r.dups != 0;
-  ctrl_loss = 0; stall_ms = 0; stall_every_ms = 0;
+  struct cfg c;
+
+  printf("-- selective repeat, fixed rate (60 Gb/s, 146 ms, window 3 x BDP unless noted)\n");
+  c = base("no loss", 60, 146, 16, 3, 0, 1, 10);              r = run(&c, 1); fail |= !r.ok || r.retx;
+  c = base("1e-3", 60, 146, 16, 3, 1e-3, 1, 10);              r = run(&c, 1); fail |= !r.ok;
+  c = base("1e-2", 60, 146, 16, 3, 1e-2, 1, 10);              r = run(&c, 1); fail |= !r.ok;
+  c = base("1e-2, 100 GiB", 60, 146, 16, 3, 1e-2, 1, 100);    r = run(&c, 1); fail |= !r.ok;
+  c = base("1e-2, 4 KiB blocks", 60, 146, 4, 3, 1e-2, 1, 10); r = run(&c, 1); fail |= !r.ok;
+  c = base("1e-2, bursts of 16", 60, 146, 16, 3, 1e-2, 16, 10); r = run(&c, 1); fail |= !r.ok;
+  c = base("5e-2, bursts of 64, 4 x BDP", 60, 146, 16, 4, 5e-2, 64, 10); r = run(&c, 1); fail |= !r.ok;
+  c = base("1e-2, window 0.5 x BDP", 60, 146, 16, 0.5, 1e-2, 1, 2); r = run(&c, 1); fail |= !r.ok;
+  c = base("lab: 90 Gb/s, 0.11 ms, no loss", 90, 0.11, 16, 200, 0, 1, 10); c.status_ms = 20;
+  r = run(&c, 1); fail |= !r.ok || r.retx;
+  c = base("lab: 90 Gb/s, 0.11 ms, 1e-3", 90, 0.11, 16, 200, 1e-3, 1, 10); c.status_ms = 20;
+  r = run(&c, 1); fail |= !r.ok;
+  c = base("100 Gb/s, 0.1 ms, 20%, window 2 x BDP", 100, 0.1, 16, 2, 0.2, 4, 1); c.status_ms = 1;
+  r = run(&c, 1); fail |= !r.ok;
+
+  printf("-- bad control channel: 50%% of statuses lost, the rest held 70 ms of every 100 ms\n");
+  c = base("lab: 90 Gb/s, 0.11 ms, 1e-2 x 8", 90, 0.11, 16, 200, 1e-2, 8, 10);
+  c.ctrl_loss = 0.5; c.stall_ms = 70; c.stall_every_ms = 100;  r = run(&c, 1); fail |= !r.ok;
+  c = base("60 Gb/s, 146 ms, 1e-2", 60, 146, 16, 3, 1e-2, 1, 10);
+  c.ctrl_loss = 0.5; c.stall_ms = 70; c.stall_every_ms = 100;  r = run(&c, 1); fail |= !r.ok;
+
+  printf("-- bottleneck: 90 Gb/s offered into an 80 Gb/s shaper\n");
+  /* SC circuit: no buffer, 146 ms */
+  c = base("circuit, no buffer, fixed 90", 90, 146, 16, 3, 0, 1, 40); c.cap_gbps = 80;
+  r = run(&c, 1); fail |= !r.ok;
+  c.name = "circuit, no buffer, rate control"; c.rc = 1;
+  r = run(&c, 1); fail |= !r.ok || r.goodput_gbps < 0.9 * 80;
+  /* production takes capacity: 80 -> 50 for 3 s, then back */
+  c = base("circuit, 80 -> 50 -> 80, rate ctl", 90, 146, 16, 3, 0, 1, 80); c.cap_gbps = 80;
+  c.cap2_gbps = 50; c.cap2_from_s = 3; c.cap2_to_s = 6; c.rc = 1;
+  /* ideal: 3 s at 80, 3 s at 50, the rest (about 3.7 s) at 80: 70.8 Gb/s on average */
+  r = run(&c, 1); fail |= !r.ok || r.goodput_gbps < 0.85 * 70.8;
+  /* random (non-congestion) loss of 1%: rate control should hold */
+  c = base("no bottleneck, 1e-2 random, rate ctl", 90, 146, 16, 3, 1e-2, 1, 40); c.rc = 1;
+  r = run(&c, 1); fail |= !r.ok || r.final_rate < 0.9 * 90;
+  /* lab: 100 ms queue in the shaper, 2 GiB window */
+  c = base("lab, 100 ms queue, fixed 90", 90, 0.11, 16, 0, 0, 1, 100); c.window_mib = 2048;
+  c.cap_gbps = 80; c.queue_ms = 100;
+  r = run(&c, 1); fail |= !r.ok;
+  c.name = "lab, 100 ms queue, rate control"; c.rc = 1;
+  r = run(&c, 1); fail |= !r.ok || r.goodput_gbps < 0.85 * 80;
+
   printf(fail ? "FAILED\n" : "all scenarios delivered every block exactly once\n");
   return fail;
 }

@@ -41,8 +41,26 @@ handling moves to software, where it can be selective.
   in bursts of `-B` blocks. The receiver sees exactly what a real loss looks
   like: a missing completion.
 
-The state machine is in `uc_sr_core.h`, with no verbs, so `uc_sr_test` can run
-it over a simulated link (rate, delay, loss) on any machine.
+- **Pacing (`-r`):** a token bucket that holds at most 64 blocks. (Before,
+  the allowance grew with elapsed time and was never capped: after a second
+  with the window full, the sender caught up by firing at line rate, which
+  overran the 80G shaper in the lab and made the loss oscillate.)
+- **Rate control (`-A`, phase 3):** AIMD on the sender's own loss rate, the
+  only signal on a path whose low-priority class has no buffer and no ECN.
+  Time is cut into epochs of max(RTT, 4 status intervals). An epoch is the
+  range of transmission numbers sent during it; once a later transmission
+  has arrived, all of its losses are known and it is judged. Loss above 2%:
+  the rate drops to what got through in the epoch, (sent − lost) / duration,
+  minus 2% (offering 90 into 80 loses 11% and lands at about 78 in one
+  step), never by more than half. Loss below 0.5%: the rate grows by 1% of
+  the ceiling, doubled after each clean epoch in a row up to 10%, so it
+  comes back quickly after production traffic leaves. In between: hold. The
+  ceiling and starting point are `-r` (100 Gb/s without it). Random loss
+  that is not congestion also cuts the rate when it is above 2%.
+
+The state machine and the rate control are in `uc_sr_core.h`, with no verbs,
+so `uc_sr_test` can run them over a simulated path (rate, delay, loss, a
+shaper with or without a queue, capacity that changes) on any machine.
 
 ## Build
 
@@ -92,7 +110,7 @@ itself. Each side writes one line per second:
 
 | Side | Columns |
 |---|---|
-| sender | `t_s, goodput_gbps, offered_gbps, new_blocks, retx_blocks, nack_lost, timeout_lost, simulated_drops, loss_pct, in_flight, statuses, delay_min_ms, delay_max_ms` |
+| sender | `t_s, goodput_gbps, offered_gbps, new_blocks, retx_blocks, nack_lost, timeout_lost, simulated_drops, loss_pct, in_flight, statuses, delay_min_ms, delay_max_ms, rate_gbps` |
 | receiver | `t_s, goodput_gbps, blocks_received, blocks_missing, loss_seen_pct, duplicates, holes_span, base` |
 
 - **Sender `loss_pct`:** blocks found lost this second (by NACK or timeout) over
@@ -147,8 +165,28 @@ Short transfers lose most to the last recoveries (about 1.5 RTT each at the
 end). In long ones the cost is blocks lost twice, which hold the window for 3
 RTT: a window of 4 × BDP or more absorbs them.
 
-## Not in phase 1
+## Simulated rate control (`uc_sr_test`, 90 Gb/s offered into an 80 Gb/s shaper)
+
+| Path | Fixed 90 | `-A` |
+|---|---|---|
+| SC circuit: 146 ms, no buffer, 40 GiB | 53.3 Gb/s, 10.9% loss | **76.0 Gb/s** (96.6% of 80), 1.9% loss, settles at 81 |
+| Same, capacity 80 → 50 for 3 s → 80, 80 GiB | — | 65.0 Gb/s (92% of the 70.8 possible), 2.6% loss |
+| No shaper, 1% random loss, 40 GiB | — | holds at 90 (loss between the thresholds) |
+| Lab: 0.11 ms, 100 ms queue, 2 GiB window | 80.0 Gb/s, 2.3% loss | 80.0 Gb/s, 1.8% loss |
+
+With no buffer the controller holds slightly above the capacity, losing 1–2%
+(the target band), which selective repeat recovers cheaply.
+
+## Lab results (datolita → turquesa, 80G shaper on the router, 16 KiB blocks)
+
+- Every block delivered once in every run; no duplicates, no bad data.
+- `-r 20/60/75`: exactly the rate, zero loss, about one core per side.
+- `-r 80/90` with the default 256 MiB window: 78.26 Gb/s (the shaper's
+  80 Gb/s of frames), zero loss: the window bounds the router queue.
+- `-r 90 -w 2G`, before the pacing fix: about 20% loss, 4.5 M retransmissions
+  (all by NACK, none by timeout), 24.8 Gb/s, oscillating 45 ↔ 0 Gb/s.
+
+## Not yet
 
 - Several UC QPs or receive threads (if one core is not enough).
-- Rate control (AIMD on the NACK rate): phase 3.
 - Integration in rdsend/rdrecv: phase 2.

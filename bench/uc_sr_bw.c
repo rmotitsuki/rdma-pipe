@@ -70,7 +70,7 @@ struct qp_info {
 
 struct opts {
   const char *server, *dev, *log_path;
-  int ib_port, gid_index, roce_version, tcp_port, verbose, verify;
+  int ib_port, gid_index, roce_version, tcp_port, verbose, verify, adaptive;
   uint64_t block, window, total;
   double loss, rate_gbps, rtt_ms, status_ms;
   uint32_t burst;
@@ -533,24 +533,33 @@ static int run_sender(struct opts *o, int sock) {
     die("sender state");
   struct sr_loss loss;
   sr_loss_init(&loss, o->loss, o->burst, o->seed);
+  /* rate control: AIMD on our own loss rate, ceiling -r (or 100 Gb/s) */
+  struct sr_rc rc;
+  uint64_t epoch = rtt_ns > 4 * interval ? rtt_ns : 4 * interval;
+  sr_rc_init(&rc, o->rate_gbps > 0 ? o->rate_gbps : 100, 1, (uint32_t)o->block, epoch,
+             1000000000ull + 4 * rtt_ns);
 
   printf("sender: %.2f GiB in %lu blocks of %lu B; window %lu slots = %.0f MiB (%.1f x BDP at %.0f Gb/s); "
-         "RTT %.2f ms; status every %.1f ms; GID index %d; loss %.2g burst %u; rate %s\n",
+         "RTT %.2f ms; status every %.1f ms; GID index %d; loss %.2g burst %u; rate %s%s\n",
          p.nblocks * (double)p.block / 1073741824.0, (unsigned long)p.nblocks, (unsigned long)o->block,
          (unsigned long)p.nslots, p.nslots * (double)p.block / (1 << 20),
          p.nslots * (double)p.block / ((o->rate_gbps > 0 ? o->rate_gbps : 100) * 1e9 / 8 * rtt_ms / 1e3),
-         o->rate_gbps > 0 ? o->rate_gbps : 100, rtt_ms, o->status_ms, c.gid_index, o->loss, o->burst, o->rate_gbps > 0 ? "limited by -r" : "port (dcb) or line rate");
+         o->rate_gbps > 0 ? o->rate_gbps : 100, rtt_ms, o->status_ms, c.gid_index, o->loss, o->burst, o->adaptive ? "adaptive (-A), ceiling " : o->rate_gbps > 0 ? "limited by -r" : "port (dcb) or line rate",
+         o->adaptive ? (o->rate_gbps > 0 ? "-r" : "100 Gb/s") : "");
 
   struct ibv_send_wr wr[POST_BATCH], *bad;
   struct ibv_sge sge[POST_BATCH];
   struct ibv_wc wc[64];
   uint64_t posted = 0, completed = 0, wire_bytes = 0;
-  double bytes_per_ns = o->rate_gbps > 0 ? o->rate_gbps / 8 : 0;
-  uint64_t t0 = now_ns(), next_rto = t0 + interval, next_report = t0 + 1000000000ull;
+  /* pacing: token bucket holding at most 64 blocks, so time spent unable to
+   * send (window full) never turns into a burst at line rate afterwards */
+  double tokens = 0, max_tokens = 64.0 * o->block;
+  uint64_t t0 = now_ns(), last_tok = t0, next_rto = t0 + interval, next_report = t0 + 1000000000ull;
   uint64_t last_report = t0, last_sim = 0;
   struct sr_tx last = tx;   /* counters at the previous report (arrays not used) */
   FILE *log = open_log(o, "t_s,goodput_gbps,offered_gbps,new_blocks,retx_blocks,nack_lost,"
-                          "timeout_lost,simulated_drops,loss_pct,in_flight,statuses,delay_min_ms,delay_max_ms");
+                          "timeout_lost,simulated_drops,loss_pct,in_flight,statuses,delay_min_ms,delay_max_ms,"
+                          "rate_gbps");
 
   /* no status for this long: the receiver or the path is gone */
   uint64_t watchdog = 20 * rtt_ns + 50 * interval;
@@ -586,13 +595,21 @@ static int run_sender(struct opts *o, int sock) {
       completed += SIG_EVERY;
     }
     if (now >= next_rto) { sr_tx_rto_scan(&tx, now); next_rto = now + interval; }
+    if (o->adaptive) sr_rc_tick(&rc, &tx, now);
+    double rate = o->adaptive ? rc.rate_gbps : o->rate_gbps;
+    if (rate > 0) {
+      tokens += (now - last_tok) * rate / 8;
+      if (tokens > max_tokens) tokens = max_tokens;
+    }
+    last_tok = now;
 
     /* post a batch */
     int k = 0;
     while (k < POST_BATCH && posted + k - completed < SQ_DEPTH - POST_BATCH) {
-      if (bytes_per_ns > 0 && wire_bytes + o->block > (now - t0) * bytes_per_ns + 64 * o->block) break;
+      if (rate > 0 && tokens < o->block) break;
       uint64_t b = sr_tx_pick(&tx);
       if (b == UINT64_MAX) break;
+      if (rate > 0) tokens -= o->block;
       uint64_t hdr[2] = { b, sr_tx_sent(&tx, b, now) };   /* block number, transmission number */
       wire_bytes += o->block;
       if (sr_loss_drop(&loss)) continue;
@@ -630,17 +647,17 @@ static int run_sender(struct opts *o, int sock) {
       double dmin = tx.delay_min_ns == UINT64_MAX ? 0 : tx.delay_min_ns / 1e6, dmax = tx.delay_max_ns / 1e6;
       if (o->verbose)
         printf("tx %6.1f s: goodput %7.2f Gb/s, offered %7.2f Gb/s, lost %lu blocks (%.3f%%; nack %lu, rto %lu, "
-               "simulated %lu), in flight %lu, statuses %lu, delay %.1f-%.1f ms\n",
+               "simulated %lu), in flight %lu, statuses %lu, delay %.1f-%.1f ms, rate %.1f\n",
                (now - t0) / 1e9, good, offered, (unsigned long)lost, lossp,
                (unsigned long)(tx.nack_retx - last.nack_retx), (unsigned long)(tx.rto_retx - last.rto_retx),
                (unsigned long)sim, (unsigned long)(tx.next - tx.base), (unsigned long)(tx.statuses - last.statuses),
-               dmin, dmax);
+               dmin, dmax, rate);
       if (log)
-        fprintf(log, "%.3f,%.3f,%.3f,%lu,%lu,%lu,%lu,%lu,%.4f,%lu,%lu,%.3f,%.3f\n", (now - t0) / 1e9, good, offered,
+        fprintf(log, "%.3f,%.3f,%.3f,%lu,%lu,%lu,%lu,%lu,%.4f,%lu,%lu,%.3f,%.3f,%.3f\n", (now - t0) / 1e9, good, offered,
                 (unsigned long)(tx.tx_new - last.tx_new), (unsigned long)(tx.tx_retx - last.tx_retx),
                 (unsigned long)(tx.nack_retx - last.nack_retx), (unsigned long)(tx.rto_retx - last.rto_retx),
                 (unsigned long)sim, lossp, (unsigned long)(tx.next - tx.base),
-                (unsigned long)(tx.statuses - last.statuses), dmin, dmax);
+                (unsigned long)(tx.statuses - last.statuses), dmin, dmax, rate);
       tx.delay_min_ns = UINT64_MAX;
       tx.delay_max_ns = 0;
       last = tx;
@@ -661,6 +678,9 @@ static int run_sender(struct opts *o, int sock) {
   printf("sender: blocks delivered after 1/2/3/4+ transmissions: %lu / %lu / %lu / %lu; statuses %lu\n",
          (unsigned long)tx.retx_hist[0], (unsigned long)tx.retx_hist[1], (unsigned long)tx.retx_hist[2],
          (unsigned long)tx.retx_hist[3], (unsigned long)tx.statuses);
+  if (o->adaptive)
+    printf("sender: rate control: %lu epochs, %lu cuts, %lu increases; final rate %.1f Gb/s\n",
+           (unsigned long)rc.epochs, (unsigned long)rc.decreases, (unsigned long)rc.increases, rc.rate_gbps);
   print_cpu("sender", secs);
   if (log) fclose(log);
   return 0;
@@ -682,6 +702,8 @@ static void usage(void) {
     "  -w SIZE    window (default 3 x BDP at -r, or at 100 Gb/s; at least 256M)\n"
     "  -s SIZE    total to transfer (10G)\n"
     "  -r GBPS    software rate limit (default none: use dcb maxrate on the port)\n"
+    "  -A         adaptive rate: AIMD on our own loss (cut above 2%%, grow below 0.5%%),\n"
+    "             starting at and never above -r (or 100 Gb/s)\n"
     "  -R MS      RTT (default: measured on the TCP setup connection)\n"
     "  -I MS      status interval (5)\n"
     "  -l P       simulated loss: fraction of transmissions dropped before posting (0)\n"
@@ -697,7 +719,7 @@ int main(int argc, char **argv) {
   struct opts o = { .ib_port = 1, .gid_index = -1, .roce_version = 2, .tcp_port = 18600, .verify = 1,
                     .block = 16384, .total = 10ull << 30, .status_ms = 5, .burst = 1 };
   int ch;
-  while ((ch = getopt(argc, argv, "p:d:i:x:T:b:w:s:r:R:I:l:B:S:L:nvh")) != -1) {
+  while ((ch = getopt(argc, argv, "p:d:i:x:T:b:w:s:r:R:I:l:B:S:L:Anvh")) != -1) {
     switch (ch) {
       case 'p': o.tcp_port = atoi(optarg); break;
       case 'd': o.dev = optarg; break;
@@ -715,6 +737,7 @@ int main(int argc, char **argv) {
       case 'S': o.seed = strtoull(optarg, NULL, 0); break;
       case 'n': o.verify = 0; break;
       case 'v': o.verbose = 1; break;
+      case 'A': o.adaptive = 1; break;
       case 'L': o.log_path = optarg; break;
       default: usage();
     }
