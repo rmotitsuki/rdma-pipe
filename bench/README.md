@@ -56,7 +56,10 @@ handling moves to software, where it can be selective.
   the ceiling, doubled after each clean epoch in a row up to 10%, so it
   comes back quickly after production traffic leaves. In between: hold. The
   ceiling and starting point are `-r` (100 Gb/s without it). Random loss
-  that is not congestion also cuts the rate when it is above 2%.
+  that is not congestion also cuts the rate when it is above 2%. Queueing
+  delay (the delay column above the lowest seen) is an earlier signal where
+  the path has a buffer: above 30 ms the rate drops 5% per epoch, above
+  10 ms it holds. On the SC circuit's class (no buffer) it stays at zero.
 
 The state machine and the rate control are in `uc_sr_core.h`, with no verbs,
 so `uc_sr_test` can run them over a simulated path (rate, delay, loss, a
@@ -177,7 +180,7 @@ RTT: a window of 4 × BDP or more absorbs them.
 | SC circuit: 146 ms, no buffer, 40 GiB | 53.3 Gb/s, 10.9% loss | **76.0 Gb/s** (96.6% of 80), 1.9% loss, settles at 81 |
 | Same, capacity 80 → 50 for 3 s → 80, 80 GiB | — | 65.0 Gb/s (92% of the 70.8 possible), 2.6% loss |
 | No shaper, 1% random loss, 40 GiB | — | holds at 90 (loss between the thresholds) |
-| Lab: 0.11 ms, 100 ms queue, 2 GiB window | 80.0 Gb/s, 2.3% loss | 80.0 Gb/s, 1.8% loss |
+| Lab: 0.11 ms, 100 ms queue, 2 GiB window | 80.0 Gb/s, 2.3% loss | 79.8 Gb/s, no loss (delay guard) |
 
 With no buffer the controller holds slightly above the capacity, losing 1–2%
 (the target band), which selective repeat recovers cheaply.
@@ -189,7 +192,19 @@ With no buffer the controller holds slightly above the capacity, losing 1–2%
 - `-r 80/90` with the default 256 MiB window: 78.26 Gb/s (the shaper's
   80 Gb/s of frames), zero loss: the window bounds the router queue.
 - `-r 90 -w 2G`, before the pacing fix: about 20% loss, 4.5 M retransmissions
-  (all by NACK, none by timeout), 24.8 Gb/s, oscillating 45 ↔ 0 Gb/s.
+  (all by NACK, none by timeout), 24.8 Gb/s, oscillating 45 ↔ 0 Gb/s. After
+  it: 43.0 Gb/s, 12.6% loss, still oscillating with a 5 s period; path delay
+  up to 0.84 s, far more than the window can fill at 80 Gb/s, so the shaper
+  sometimes drains much slower (not reproduced in the simulation).
+- `-r 90 -A` with the default window: 78.26 Gb/s, no loss, 22.9 ms of
+  standing queue (before the delay guard).
+- `-r 90 -A -w 2G` hung at the end: the last 556 new blocks were lost while
+  only retransmissions of lower blocks still arrived. They were above the
+  receiver's highest block, so outside the bitmap, and sent before the
+  newest arrival, so outside the tail timeout. Fixed: the loss rule now also
+  covers blocks above highest; `uc_sr_test` has a tail stress test (20
+  seeds) that hangs without the fix and a stall detector.
+- `reordered` stayed 0 in every lab run.
 
 ## Not yet
 

@@ -296,6 +296,25 @@ static inline void sr_tx_on_status(struct sr_tx *tx, const struct sr_status *st,
       }
     }
   }
+  /* Blocks at or above highest are not in the bitmap, but the same rule
+   * holds: one sent before the newest arrival was lost. This happens when
+   * the newest arrival is a retransmission of a lower block (window full,
+   * end of the transfer) while the last new blocks were lost; without it
+   * those blocks wait forever (the tail timeout only covers writes sent
+   * after the newest arrival). First transmissions go out in block order, so
+   * the scan stops at the first block sent once and after the arrival. */
+  for (uint64_t b = st->highest > tx->base ? st->highest : tx->base; b < tx->next; b++) {
+    uint64_t s = b % tx->nslots;
+    if (tx->last_txseq[s] < st->txseq) {
+      if (!tx->queued[s]) {
+        sr_tx_note_loss(tx, tx->last_txseq[s]);
+        sr_tx_queue(tx, b);
+        tx->nack_retx++;
+      }
+    } else if (tx->tx_count[s] <= 1) {
+      break;
+    }
+  }
 }
 
 /* Tail timeout. While writes keep arriving, every loss shows up through a
@@ -340,6 +359,11 @@ static inline void sr_tx_rto_scan(struct sr_tx *tx, uint64_t now) {
  *               each clean epoch in a row up to 10% of the ceiling, so the
  *               rate comes back quickly after production traffic leaves;
  *   otherwise   hold.
+ * Queueing delay is a second, earlier signal where the path has a buffer
+ * (the lab's shaper queues up to 100 ms before it drops; the SC circuit's
+ * class has none, so there it stays at zero): delay above the lowest seen
+ * by more than q_hi (30 ms) cuts the rate by 5%, above q_lo (10 ms) holds
+ * it. The delay sample carries up to one status interval of noise.
  * The next epoch starts when the previous one is judged, so a decrease is
  * never judged on traffic sent before it (one decrease per round trip).
  * Losses not caused by congestion (random loss above hi) also decrease the
@@ -349,12 +373,14 @@ struct sr_rc {
   double rate_gbps, max_gbps, min_gbps, step_gbps;
   int clean;                  /* clean epochs in a row */
   double lo, hi, margin;
+  uint64_t q_lo_ns, q_hi_ns, base_delay_ns;
   uint64_t epoch_ns, judge_timeout_ns;
   uint32_t block;
   int state;                  /* 0 measuring, 1 waiting for the verdict */
   uint64_t t_open, t_close;
   /* last verdict, for logs */
   double last_loss, last_delivered_gbps;
+  uint64_t last_qdelay_ns;
   uint64_t epochs, decreases, increases;
 };
 
@@ -367,6 +393,9 @@ static inline void sr_rc_init(struct sr_rc *rc, double max_gbps, double min_gbps
   rc->lo = 0.005;
   rc->hi = 0.02;
   rc->margin = 0.02;
+  rc->q_lo_ns = 10000000;
+  rc->q_hi_ns = 30000000;
+  rc->base_delay_ns = UINT64_MAX;
   rc->block = block;
   rc->epoch_ns = epoch_ns;
   rc->judge_timeout_ns = judge_timeout_ns;
@@ -397,6 +426,13 @@ static inline void sr_rc_tick(struct sr_rc *rc, struct sr_tx *tx, uint64_t now) 
   double loss = (double)tx->meas_lost / n;
   double secs = (rc->t_close - rc->t_open) / 1e9;
   double delivered = (n - tx->meas_lost) * (double)rc->block * 8 / secs / 1e9;
+  /* queueing delay: latest sample above the lowest ever seen */
+  uint64_t qd = 0;
+  if (tx->delay_ns) {
+    if (tx->delay_ns < rc->base_delay_ns) rc->base_delay_ns = tx->delay_ns;
+    qd = tx->delay_ns - rc->base_delay_ns;
+  }
+  rc->last_qdelay_ns = qd;
   rc->last_loss = loss;
   rc->last_delivered_gbps = delivered;
   rc->epochs++;
@@ -407,7 +443,12 @@ static inline void sr_rc_tick(struct sr_rc *rc, struct sr_tx *tx, uint64_t now) 
     if (rc->rate_gbps < rc->min_gbps) rc->rate_gbps = rc->min_gbps;
     rc->decreases++;
     rc->clean = 0;
-  } else if (loss < rc->lo) {
+  } else if (qd > rc->q_hi_ns) {           /* queue building: back off gently */
+    rc->rate_gbps *= 0.95;
+    if (rc->rate_gbps < rc->min_gbps) rc->rate_gbps = rc->min_gbps;
+    rc->decreases++;
+    rc->clean = 0;
+  } else if (loss < rc->lo && qd <= rc->q_lo_ns) {
     double step = rc->step_gbps * (double)(1u << (rc->clean < 4 ? rc->clean : 4));
     if (step > rc->max_gbps / 10) step = rc->max_gbps / 10;
     rc->rate_gbps += step;

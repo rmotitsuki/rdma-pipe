@@ -34,6 +34,7 @@ struct cfg {
   double cap_gbps, queue_ms;
   double cap2_gbps, cap2_from_s, cap2_to_s;   /* capacity cap2 during [from, to) */
   int rc;                 /* rate control on */
+  uint64_t seed;
 };
 
 struct ev { uint64_t t, b, txseq; };
@@ -64,7 +65,7 @@ static struct result run(const struct cfg *c, int verbose) {
   sr_rx_init(&rx, nblocks, nslots);
   uint64_t rto = 2 * rtt_ns + 4 * interval;
   sr_tx_init(&tx, nblocks, nslots, rto);
-  sr_loss_init(&l, c->loss, c->burst, 12345);
+  sr_loss_init(&l, c->loss, c->burst, c->seed ? c->seed * 7919 : 12345);
   sr_loss_init(&cl, c->ctrl_loss, 1, 777);
   uint64_t epoch = rtt_ns > 4 * interval ? rtt_ns : 4 * interval;
   sr_rc_init(&rc, c->gbps, 1, block, epoch, 1000000000ull + 4 * rtt_ns);
@@ -83,8 +84,12 @@ static struct result run(const struct cfg *c, int verbose) {
 
   uint64_t t = 0, next_status = interval, last_gap_status = 0, next_rto = interval;
   uint64_t wire_free = 0, bfree = 0, bdrops = 0;
-  uint64_t limit = (uint64_t)(3600e9);
+  uint64_t limit = (uint64_t)(3600e9), last_progress = 0, progress_base = 0;
+  int stalled = 0;
   while (rx.base < nblocks && t < limit) {
+    /* no progress for 10 s of simulated time: a deadlock */
+    if (rx.base != progress_base) { progress_base = rx.base; last_progress = t; }
+    else if (t - last_progress > 10000000000ull) { stalled = 1; break; }
     /* 1. data arrivals */
     while (qh != qt && q[qh].t <= t) {
       sr_rx_on_block(&rx, q[qh].b, q[qh].txseq);
@@ -167,14 +172,14 @@ static struct result run(const struct cfg *c, int verbose) {
   res.sent = tx.tx_new + tx.tx_retx;
   res.final_rate = rc.rate_gbps; res.decreases = rc.decreases;
   res.ok = rx.base == nblocks && rx.dups == 0 && rx.reordered == 0 && rx.received == nblocks && tx.base == nblocks &&
-           rx.skipped <= drops;
+           rx.skipped <= drops && !stalled;
   if (verbose) {
     printf("%-34s goodput %6.2f Gb/s (%5.1f%% of %.0f) %5.1f s, loss %6.3f%%, retx %lu (nack %lu rto %lu), dups %lu",
            c->name, res.goodput_gbps, 100 * res.goodput_gbps / res.ideal_gbps, ideal_rate, res.seconds,
            100.0 * drops / res.sent, (unsigned long)res.retx, (unsigned long)res.nack, (unsigned long)res.rto,
            (unsigned long)res.dups);
     if (c->rc) printf(", rate %.1f (%lu cuts)", rc.rate_gbps, (unsigned long)rc.decreases);
-    printf(" %s\n", res.ok ? "OK" : "FAIL");
+    printf(" %s%s\n", res.ok ? "OK" : "FAIL", stalled ? " (stalled)" : "");
   }
   for (uint64_t i = 0; i < scap; i++) free(sq[i].st);
   sr_rx_free(&rx); sr_tx_free(&tx); free(q); free(sq);
@@ -240,6 +245,21 @@ int main(int argc, char **argv) {
   r = run(&c, 1); fail |= !r.ok;
   c.name = "lab, 100 ms queue, rate control"; c.rc = 1;
   r = run(&c, 1); fail |= !r.ok || r.goodput_gbps < 0.85 * 80;
+
+  /* lab run that hung: the last new blocks lost while only retransmissions
+   * of lower blocks still arrive (window full, deep queue, heavy loss) */
+  printf("-- tail: heavy loss at the end of short transfers, 20 seeds\n");
+  {
+    int bad = 0;
+    for (int seed = 1; seed <= 20; seed++) {
+      c = base("tail stress", 90, 0.11, 16, 0, 0.2, 64, 0.5); c.window_mib = 64; c.status_ms = 5;
+      c.seed = seed;
+      r = run(&c, 0);
+      if (!r.ok) { bad++; c.name = "tail stress (failed seed)"; run(&c, 1); }
+    }
+    printf("tail stress: %d of 20 seeds failed\n", bad);
+    fail |= bad != 0;
+  }
 
   printf(fail ? "FAILED\n" : "all scenarios delivered every block exactly once\n");
   return fail;
