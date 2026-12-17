@@ -74,6 +74,7 @@ struct opts {
   int ib_port, gid_index, roce_version, tcp_port, verbose, verify, adaptive;
   uint64_t block, window, total;
   double loss, rate_gbps, start_gbps, rtt_ms, status_ms;
+  const char *trace_path;
   uint32_t burst;
   uint64_t seed;
 };
@@ -460,6 +461,7 @@ static int run_receiver(struct opts *o, int sock) {
   for (;;) {
     int n = ibv_poll_cq(c.dcq, 64, wc);
     if (n < 0) die("ibv_poll_cq data");
+    if (n > 0) rx.now_ns = now_ns();   /* arrival time carried in statuses */
     for (int i = 0; i < n; i++) {
       if (wc[i].status != IBV_WC_SUCCESS) {
         fprintf(stderr, "uc_sr_bw: data completion error %s\n", ibv_wc_status_str(wc[i].status));
@@ -630,6 +632,11 @@ static int run_sender(struct opts *o, int sock) {
    * send (window full) never turns into a burst at line rate afterwards */
   double tokens = 0, max_tokens = 64.0 * o->block;
   uint64_t t0 = now_ns(), last_tok = t0, next_rto = t0 + interval, next_report = t0 + 1000000000ull;
+  if (o->adaptive && o->trace_path) {
+    rc.trace = fopen(o->trace_path, "w");
+    if (!rc.trace) fprintf(stderr, "cannot open %s: %s\n", o->trace_path, strerror(errno));
+    sr_rc_trace_header(&rc, t0);
+  }
   uint64_t last_report = t0, last_sim = 0;
   struct sr_tx last = tx;   /* counters at the previous report (arrays not used) */
   FILE *log = open_log(o, "t_s,goodput_gbps,offered_gbps,new_blocks,retx_blocks,nack_lost,"
@@ -766,6 +773,7 @@ static int run_sender(struct opts *o, int sock) {
     printf("sender: rate control: %lu epochs, %lu cuts (%lu queue drains), %lu increases; final rate %.1f Gb/s\n",
            (unsigned long)rc.epochs, (unsigned long)rc.decreases, (unsigned long)rc.drains,
            (unsigned long)rc.increases, rc.rate_gbps);
+  if (rc.trace) fclose(rc.trace);
   print_cpu("sender", secs);
   if (log) fclose(log);
   return 0;
@@ -791,6 +799,7 @@ static void usage(void) {
     "             queueing delay, never above -r (or 100 Gb/s); starts at half of it and\n"
     "             grows 25%% per RTT until the first loss or queue\n"
     "  -G GBPS    with -A: starting rate (-G equal to -r: start at the ceiling)\n"
+    "  -V FILE    with -A: one CSV line per rate-control verdict\n"
     "  -R MS      RTT (default: measured on the TCP setup connection)\n"
     "  -I MS      status interval (5)\n"
     "  -l P       simulated loss: fraction of transmissions dropped before posting (0)\n"
@@ -806,7 +815,7 @@ int main(int argc, char **argv) {
   struct opts o = { .ib_port = 1, .gid_index = -1, .roce_version = 2, .tcp_port = 18600, .verify = 1,
                     .block = 16384, .total = 10ull << 30, .status_ms = 5, .burst = 1 };
   int ch;
-  while ((ch = getopt(argc, argv, "p:d:i:x:T:b:w:s:r:G:R:I:l:B:S:L:Anvh")) != -1) {
+  while ((ch = getopt(argc, argv, "p:d:i:x:T:b:w:s:r:G:V:R:I:l:B:S:L:Anvh")) != -1) {
     switch (ch) {
       case 'p': o.tcp_port = atoi(optarg); break;
       case 'd': o.dev = optarg; break;
@@ -818,6 +827,7 @@ int main(int argc, char **argv) {
       case 's': o.total = parse_size(optarg); break;
       case 'r': o.rate_gbps = atof(optarg); break;
       case 'G': o.start_gbps = atof(optarg); break;
+      case 'V': o.trace_path = optarg; break;
       case 'R': o.rtt_ms = atof(optarg); break;
       case 'I': o.status_ms = atof(optarg); break;
       case 'l': o.loss = atof(optarg); break;

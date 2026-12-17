@@ -38,6 +38,7 @@ struct cfg {
   double start_gbps;      /* rate control: starting rate (0 = default ramp from half) */
   int no_probe;           /* no tail probe (timeout only) */
   uint32_t tail_drop;     /* the first transmission of the last tail_drop blocks is lost */
+  FILE *trace;            /* rate-control verdicts (CSV) */
   uint64_t seed;
   int no_txseq;           /* writes carry no transmission number (rdsend) */
   uint64_t credit;        /* receiver takes at most base + credit blocks (0 = all) */
@@ -83,6 +84,8 @@ static struct result run(const struct cfg *c, int verbose) {
   uint64_t epoch = rtt_ns > 4 * interval ? rtt_ns : 4 * interval;
   sr_rc_init(&rc, c->gbps, 1, block, epoch, 1000000000ull + 4 * rtt_ns);
   sr_rc_start_at(&rc, c->start_gbps);
+  rc.trace = c->trace;
+  sr_rc_trace_header(&rc, 0);
   uint64_t stall = (uint64_t)(c->stall_ms * 1e6), stall_every = (uint64_t)(c->stall_every_ms * 1e6);
   uint64_t qns = (uint64_t)(c->queue_ms * 1e6);
   uint64_t c2from = (uint64_t)(c->cap2_from_s * 1e9), c2to = (uint64_t)(c->cap2_to_s * 1e9);
@@ -126,6 +129,7 @@ static struct result run(const struct cfg *c, int verbose) {
     else if (t - last_progress > 10000000000ull) { stalled = 1; break; }
     /* 1. data arrivals */
     while (qh != qt && q[qh].t <= t) {
+      rx.now_ns = q[qh].t + 7777777;   /* receiver clock: arrival time plus an offset */
       sr_rx_on_block(&rx, q[qh].b, c->no_txseq ? 0 : q[qh].txseq);
       if (R) rx.limit = (rx.base / c->ring_chunk + R) * c->ring_chunk;   /* whole chunks on disk */
       else if (c->credit) rx.limit = rx.base + c->credit;

@@ -148,7 +148,8 @@ Sender (`rdsend`, sent to the receiver during the handshake):
 | `RDMA_TRANSPORT` | `rc` | `uc-sr`: UC writes with selective repeat and rate control in software (see below). Regular files only; a stream falls back to `rc`. |
 | `RDMA_UCSR_BLOCK_KB` | 16 | `uc-sr` block size (power of two, 4..1024 KiB, dividing the chunk size). One lost packet costs one block. |
 | `RDMA_UCSR_RATE_GBPS` | interface speed | `uc-sr` rate ceiling. |
-| `RDMA_UCSR_START_GBPS` | 70% of the ceiling | `uc-sr` starting rate; it then grows 25% per RTT until the first queue or clear loss. Equal to the ceiling: start there, no ramp. |
+| `RDMA_UCSR_START_GBPS` | 70% of the ceiling | `uc-sr` starting rate; it then grows 10% per RTT until the queue starts to grow or loss is clear. Equal to the ceiling: start there, no ramp. |
+| `RDMA_UCSR_TRACE` | — | `uc-sr` sender: file for one CSV line per rate-control verdict (rates, loss, queueing delay, action). |
 | `RDMA_UCSR_ADAPTIVE` | 1 | `uc-sr` rate control: AIMD on the sender's own loss (cut above 2%, grow below 0.5%) and on queueing delay. `0` = fixed rate at the ceiling. |
 | `RDMA_UCSR_STATUS_MS` | 5 | `uc-sr` receiver status interval. |
 
@@ -183,10 +184,13 @@ the same zero-copy placement but recovers in software:
   on one queue pair arrive in order); at the tail, where nothing arrives after
   it, once the path delay plus 3 status intervals have passed with nothing
   new arriving (tail probe), else after a timeout;
-- the rate starts at 70% of the ceiling, grows 25% per RTT until the first
-  queue or clear loss, and then follows the sender's own loss and the
-  queueing delay; a queue above 30 ms is drained in about one RTT (rate cut in
-  proportion to it, then back to what was getting through);
+- the rate starts at 70% of the ceiling, grows 10% per RTT until the queue
+  starts to grow or loss is clear, and then follows the sender's own loss
+  and the queueing delay; a queue above 30 ms is drained in about one RTT
+  (rate cut in proportion to it, then back to what was getting through), and
+  near that rate it probes up slowly. Statuses carry the receiver's arrival
+  time, so the queueing delay is measured one way, without the status
+  interval's noise (status format "UCS2": both sides must run this version);
 - the key, its ACK and the end-of-stream sentinel still go over RC.
 
 The automatic window targets 3 × BDP for uc-sr (1.5 × for rc), up to 8 GiB

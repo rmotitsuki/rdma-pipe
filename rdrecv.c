@@ -621,6 +621,7 @@ static int ucsr_receive(struct ucsr_rx_args *a) {
   while (!sentinel && !failed) {
     int n = ibv_poll_cq(a->dcq, 64, wcs);
     if (n < 0) { fprintf(stderr, "rdrecv: ibv_poll_cq data failed\n"); failed = 1; break; }
+    if (n > 0) rx.now_ns = ucsr_now_ns();   /* arrival time carried in statuses */
     for (int i = 0; i < n; i++) {
       if (wcs[i].status != IBV_WC_SUCCESS) {
         fprintf(stderr, "rdrecv: data completion failed: %s\n", ibv_wc_status_str(wcs[i].status));

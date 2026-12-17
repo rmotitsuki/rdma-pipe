@@ -583,6 +583,12 @@ static int ucsr_send(struct ucsr_tx_args *a) {
   uint64_t freed = 0, free_target = 0, free_mark = 0;
   double tokens = 0, max_tokens = 64.0 * a->block;
   uint64_t t0 = ucsr_now_ns(), last_tok = t0, next_rto = t0 + interval;
+  const char *trace_path = getenv("RDMA_UCSR_TRACE");
+  if (a->adaptive && trace_path && *trace_path) {
+    rc.trace = fopen(trace_path, "w");
+    if (!rc.trace) fprintf(stderr, "rdsend: cannot open RDMA_UCSR_TRACE '%s': %s\n", trace_path, strerror(errno));
+    sr_rc_trace_header(&rc, t0);
+  }
   uint64_t next_report = t0 + 1000000000ull, last_report = t0;
   uint64_t watchdog = 20 * rtt_ns + 50 * interval;
   if (watchdog < 5000000000ull) watchdog = 5000000000ull;
@@ -752,6 +758,7 @@ static int ucsr_send(struct ucsr_tx_args *a) {
               "final rate %.1f Gb/s\n", (unsigned long long)rc.epochs, (unsigned long long)rc.decreases,
               (unsigned long long)rc.drains, (unsigned long long)rc.increases, rc.rate_gbps);
   }
+  if (rc.trace) fclose(rc.trace);
   sr_tx_free(&tx);
   return failed ? -1 : 0;
 }
@@ -911,7 +918,8 @@ int main(int argc, char *argv[]) {
    * RC's go-back-N collapses. Regular files only.
    *   RDMA_UCSR_BLOCK_KB   block size (16; power of two, 4..1024)
    *   RDMA_UCSR_RATE_GBPS  rate ceiling (default: interface speed)
-   *   RDMA_UCSR_START_GBPS starting rate (default: half the ceiling, then
+   *   RDMA_UCSR_TRACE      file: one CSV line per rate-control verdict
+   *   RDMA_UCSR_START_GBPS starting rate (default: 70% of the ceiling, then
    *                        +25% per RTT until the first loss or queue)
    *   RDMA_UCSR_ADAPTIVE   1 (default): AIMD on own loss and queueing delay;
    *                        0: fixed rate at the ceiling

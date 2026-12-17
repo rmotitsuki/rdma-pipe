@@ -64,14 +64,32 @@ handling moves to software, where it can be selective.
   233 ms loop, starting at 100 Gb/s into the 78 Gb/s shaper cost 20% of the
   blocks and 40% of the throughput against starting at 80 (three alternated
   runs each); the measured delay reached 460-550 ms (a queue of 230-320 ms)
-  and loss came in waves at the same points in every run. The rate now
-  starts at 70% of the ceiling (`-G` to change it) and grows 25% per RTT
-  until the first epoch with a queue above 10 ms or more than 5% loss.
+  and loss came in waves at the same points in every run. A first version
+  (24d3a61: start at 70%, +25% per RTT) did no better on the loop (A/B,
+  2+2 runs: 43.6 / 47.6 against 58.4 / 65.9 Gb/s): verdicts come one RTT
+  late, so the ramp kept growing on epochs sent below the bottleneck and
+  reached the ceiling before the first queue was seen (the simulator shows
+  the same once traced). Now the rate starts at 70% of the ceiling (`-G`),
+  grows 10% per RTT, never more than 10% over the rate the judged epoch was
+  sent at, and the start-up ends at the first epoch during which the queue
+  grew by more than 2% of its duration (the bottleneck compresses it), or
+  with a queue above 10 ms, or more than 5% loss.
+- **Receiver timestamps:** statuses carry the receiver's clock at the newest
+  arrival; against the send time of that transmission it is the one-way
+  delay plus a constant offset, so the queueing delay and how much the queue
+  grew during an epoch are exact, instead of carrying up to one status
+  interval (5 ms) of noise from the round trip. The status magic is now
+  "UCS2": an older peer's statuses are refused.
   Queueing delay (the delay column above the lowest seen) above 30 ms
   drains the queue: the target is what got through, measured on the
   receiver's clock (the send duration stretched by how much the delay grew
   during the epoch), minus 2%; the rate goes to target x (1 - queue / RTT),
-  at least half of it, for about one RTT, then back to target. (Before: 2%
+  at least half of it, for about one RTT, then back to target; the backlog
+  counts what was sent above the bottleneck since the delay sample (one
+  path delay). Increases stop while the queue grows, and within 2% of the
+  highest rate that got through at a drain they are 1% of the ceiling per
+  RTT (doubling took the loop from 77 to 87 in one RTT, and the next second
+  lost 37%). (Before: 2%
   below what got through, at most 5% per RTT, which took ~5 s to empty a
   250 ms queue.) Above 10 ms it holds. On the SC circuit's class (no
   buffer) it stays at zero.
@@ -81,6 +99,11 @@ handling moves to software, where it can be selective.
   and arrivals have stopped for 3 intervals, everything sent after the
   newest arrival is resent. Simulated, 28 GiB on the loop with the last 8
   blocks lost: 3.45 s instead of 3.92 s.
+- **Traces:** `-V FILE` (bench) or `RDMA_UCSR_TRACE=FILE` (rdsend) writes
+  one CSV line per verdict: epoch sent / delivered / delivered on the
+  receiver's clock, loss, RTT, queueing delay, rate before and after, action.
+  `tools/nic_counters.sh snap|diff` shows which NIC counters moved during a
+  run (receive buffer exhaustion, ECN / CNP, pause frames, discards).
 
 The state machine and the rate control are in `uc_sr_core.h`, with no verbs,
 so `uc_sr_test` can run them over a simulated path (rate, delay, loss, a
@@ -196,13 +219,13 @@ RTT: a window of 4 × BDP or more absorbs them.
 
 ## Simulated rate control (`uc_sr_test`, 90 Gb/s offered into an 80 Gb/s shaper)
 
-| Path | Fixed 90 | `-A` (start-up + drain, 2026-12-17) |
+| Path | Fixed 90 | `-A` (start-up + drain + timestamps) |
 |---|---|---|
-| SC circuit: 146 ms, no buffer, 40 GiB | 54.4 Gb/s, 10.9% loss | **74.8 Gb/s** (95.0% of 80), 1.5% loss (starting at the ceiling: 78.0, 99.2%) |
-| Same, capacity 80 → 50 for 3 s → 80, 80 GiB | — | 67.6 Gb/s (85.2%), 2.8% loss |
+| SC circuit: 146 ms, no buffer, 40 GiB | 54.4 Gb/s, 10.9% loss | **76.7 Gb/s** (97.4% of 80), 1.4% loss (starting at the ceiling: 78.0, 99.2%) |
+| Same, capacity 80 → 50 for 3 s → 80, 80 GiB | — | 67.0 Gb/s (84.5%), 2.2% loss |
 | No shaper, 1% random loss, 40 GiB | — | ramps to 90 and holds (loss between the thresholds) |
-| Lab: 0.11 ms, 100 ms queue, 2 GiB window | 80.0 Gb/s, 2.3% loss | 79.2 Gb/s, no loss (25 drains) |
-| Loop: 233 ms, 78 Gb/s shaper, 28 GiB, start at 100, 100 / 250 ms queue | — | 75.4 / 75.4 Gb/s (before the drain: 74.4 / 70.7, 3.6 / 5.6% loss) |
+| Lab: 0.11 ms, 100 ms queue, 2 GiB window | 80.0 Gb/s, 2.3% loss | 79.8 Gb/s, no loss (7 drains) |
+| Loop: 233 ms, 78 Gb/s shaper, 28 GiB, start at 100, 100 / 250 ms queue | — | 75.1 / 75.2 Gb/s (before the drain: 74.4 / 70.7, 3.6 / 5.6% loss); default start (70): 74.1, no loss |
 
 The start-up costs about 0.1–0.2 s against starting at the bottleneck (the
 circuit row); it is there because starting 28% above the loop's shaper cost
@@ -211,8 +234,9 @@ circuit row); it is there because starting 28% above the loop's shaper cost
 Quarter-RTT epochs against one epoch per RTT, with a
 production-traffic model (the capacity left for us drops from 80 to 30-60
 Gb/s for 0.3-1.5 s, on average every 3 s; 233 ms; 5 seeds): no buffer 81.9%
-→ 87.6% of the capacity left, 100 ms queue 84.2% → 89.2% (with the start-up
-and drain: 87.2% and 87.0%). An oracle that
+→ 87.6% of the capacity left, 100 ms queue 84.2% → 89.2% (with the start-up,
+drain and timestamps: 86.6% and 84.5%; the deeper drains cost there, in a
+model that does not reproduce what overshooting does on the real loop). An oracle that
 knows the capacity one RTT late gets 95.4%; a fixed rate of 85 (no rate
 control) 78.7%, losing 14.7% of what it sends.
 
