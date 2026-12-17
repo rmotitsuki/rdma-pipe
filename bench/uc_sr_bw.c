@@ -39,7 +39,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "uc_sr_core.h"
+#include "../uc_sr_core.h"
 
 #define PARAMS_MAGIC 0x55435331u /* "UCS1" */
 #define SIG_EVERY 16             /* signal one send in SIG_EVERY */

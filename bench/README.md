@@ -206,7 +206,16 @@ With no buffer the controller holds slightly above the capacity, losing 1–2%
   seeds) that hangs without the fix and a stall detector.
 - `reordered` stayed 0 in every lab run.
 
+## Phase 2: rdsend / rdrecv
+
+`RDMA_TRANSPORT=uc-sr` on the sender (see the main README). File data cannot
+carry the 16-byte header the benchmark uses, so the receiver reports the
+block that arrived last and the sender looks up that block's last
+transmission number (same results in `uc_sr_test`, which runs every scenario
+header-less too). The receiver also advertises how far its memory is ready:
+direct-mode ring slots already written to disk, or chunks prefaulted for an
+ODP destination.
+
 ## Not yet
 
 - Several UC QPs or receive threads (if one core is not enough).
-- Integration in rdsend/rdrecv: phase 2.

@@ -13,7 +13,7 @@ all: $(PROG)
 debug: CFLAGS=-Wall -Werror -g -DDEBUG
 debug: $(PROG)
 
-.c.o:
+%.o: %.c uc_sr_core.h ucsr_verbs.h
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ $<
 
 rdsend: $(OBJS)
@@ -25,10 +25,10 @@ rdrecv: $(OBJS)
 # UC-SR benchmark (phase 1): make bench; make bench-test runs the simulated-link test
 bench: bench/uc_sr_bw bench/uc_sr_test
 
-bench/uc_sr_bw: bench/uc_sr_bw.c bench/uc_sr_core.h
+bench/uc_sr_bw: bench/uc_sr_bw.c uc_sr_core.h
 	$(CC) -O2 -Wall -Werror -o $@ bench/uc_sr_bw.c -libverbs
 
-bench/uc_sr_test: bench/uc_sr_test.c bench/uc_sr_core.h
+bench/uc_sr_test: bench/uc_sr_test.c uc_sr_core.h
 	$(CC) -O2 -Wall -Werror -o $@ bench/uc_sr_test.c
 
 bench-test: bench/uc_sr_test

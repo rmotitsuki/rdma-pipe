@@ -1,8 +1,9 @@
 /*
- * uc_sr_core.h - selective-repeat state machine for uc_sr_bw.
+ * uc_sr_core.h - selective-repeat state machine over UC (UC-SR).
  *
- * Transport-independent: no verbs here, so the same code runs in the
- * benchmark and in the simulated-link test (uc_sr_test.c).
+ * Transport-independent: no verbs here, so the same code runs in rdsend /
+ * rdrecv (RDMA_TRANSPORT=uc-sr), in the benchmark (bench/uc_sr_bw.c) and in
+ * the simulated-path test (bench/uc_sr_test.c).
  *
  * Model
  *   The transfer is nblocks fixed-size blocks. The receiver has nslots slots;
@@ -15,7 +16,14 @@
  *     base       lowest block not yet received
  *     highest    1 + highest block received
  *     bits       one bit per block in [base, highest): 1 = received
- *     txseq      highest transmission number received
+ *     txseq      highest transmission number received, when writes carry
+ *                one (the benchmark puts it in the block); 0 otherwise
+ *     last_block 1 + block of the most recent arrival (when txseq is 0: the
+ *                sender looks up that block's last transmission number;
+ *                rdsend cannot add a header to file data)
+ *     limit      1 + highest block the receiver can take now (0 = no
+ *                limit): receive memory still being written to disk or not
+ *                yet prefaulted
  *   Every transmission (first or repeated) carries a transmission number
  *   that grows by one per write. Writes of one queue pair arrive in the
  *   order they were sent, so a block whose last transmission has a lower
@@ -43,7 +51,9 @@ struct sr_status {
   uint64_t seq;
   uint64_t base;
   uint64_t highest;
-  uint64_t txseq;     /* highest transmission number received */
+  uint64_t txseq;     /* highest transmission number received (0 = not carried) */
+  uint64_t last_block;/* 1 + block of the most recent arrival (0 = none) */
+  uint64_t limit;     /* 1 + highest block the receiver can take (0 = no limit) */
   uint64_t bits[];    /* bit i of the bitmap = block base + i received */
 };
 
@@ -76,6 +86,8 @@ struct sr_rx {
   uint64_t skipped;   /* blocks found missing when a later one arrived (losses seen) */
   uint64_t seq;
   uint64_t txseq;     /* highest transmission number received */
+  uint64_t last_block;/* 1 + block of the most recent arrival */
+  uint64_t limit;     /* set by the caller: advertised in statuses */
   uint64_t reordered; /* arrivals older than one already received: the path
                          reordered (the loss rule assumes it does not) */
   int new_gap;        /* a gap opened since the last status */
@@ -109,6 +121,7 @@ static inline uint64_t sr_rx_block_of(const struct sr_rx *rx, uint32_t imm) {
 static inline int sr_rx_on_block(struct sr_rx *rx, uint64_t b, uint64_t txseq) {
   if (txseq > rx->txseq) rx->txseq = txseq;
   else if (txseq) rx->reordered++;
+  if (b != UINT64_MAX) rx->last_block = b + 1;
   if (b == UINT64_MAX || b < rx->base || b >= rx->base + rx->nslots || b >= rx->nblocks) {
     rx->stale++;
     return 0;
@@ -146,6 +159,8 @@ static inline void sr_rx_status(struct sr_rx *rx, struct sr_status *st) {
   st->base = rx->base;
   st->highest = rx->highest;
   st->txseq = rx->txseq;
+  st->last_block = rx->last_block;
+  st->limit = rx->limit;
   uint64_t span = rx->highest - rx->base;
   st->nwords = (uint32_t)((span + 63) / 64);
   for (uint64_t i = 0; i < st->nwords; i++)
@@ -162,6 +177,8 @@ struct sr_tx {
   uint64_t nblocks, nslots;
   uint64_t next;        /* next new block */
   uint64_t base;        /* receiver's base from the latest status */
+  uint64_t rx_limit;    /* receiver's limit from the latest status (0 = none) */
+  uint64_t src_limit;   /* set by the caller: new blocks below this are ready */
   uint64_t highest;     /* receiver's highest from the latest status */
   uint64_t last_seq;
   uint64_t *last_send;  /* per slot, ns */
@@ -194,6 +211,7 @@ static inline int sr_tx_init(struct sr_tx *tx, uint64_t nblocks, uint64_t nslots
   tx->nslots = nslots;
   tx->rto_ns = rto_ns;
   tx->rq_cap = nslots + 1;
+  tx->src_limit = nblocks;
   tx->last_send = calloc(nslots, sizeof(uint64_t));
   tx->last_txseq = calloc(nslots, sizeof(uint64_t));
   tx->txmask = (1ull << 22) - 1;   /* 4 M transmissions in flight at most */
@@ -227,7 +245,8 @@ static inline uint64_t sr_tx_pick(struct sr_tx *tx) {
     tx->queued[b % tx->nslots] = 0;
     if (b >= tx->base) return b;          /* still missing */
   }
-  if (tx->next < tx->nblocks && tx->next < tx->base + tx->nslots) {
+  if (tx->next < tx->nblocks && tx->next < tx->base + tx->nslots &&
+      tx->next < tx->src_limit && (tx->rx_limit == 0 || tx->next < tx->rx_limit)) {
     uint64_t b = tx->next++;
     uint64_t s = b % tx->nslots;
     tx->tx_count[s] = 0;
@@ -267,6 +286,16 @@ static inline void sr_tx_on_status(struct sr_tx *tx, const struct sr_status *st,
   tx->last_seq = st->seq;
   tx->statuses++;
   tx->last_status_ns = now;
+  /* Transmission number of the newest arrival: carried, or looked up from the
+   * block that arrived last (valid while its slot is not reused: the sender
+   * has not sent b + nslots before learning a base above b). */
+  uint64_t txs = st->txseq;
+  if (!txs && st->last_block) {
+    uint64_t lb = st->last_block - 1;
+    if (lb >= tx->base && lb < tx->next) txs = tx->last_txseq[lb % tx->nslots];
+  }
+  if (txs < tx->seen_txseq) txs = tx->seen_txseq;   /* never forget what arrived */
+  if (st->limit > tx->rx_limit) tx->rx_limit = st->limit;
   if (st->base > tx->base) {
     sr_tx_count_acked(tx, tx->base, st->base);
     tx->base = st->base;
@@ -274,12 +303,12 @@ static inline void sr_tx_on_status(struct sr_tx *tx, const struct sr_status *st,
   if (st->highest > tx->highest) tx->highest = st->highest;
   /* delay: only from a status that reports a newer write (an old one would
    * measure how long nothing arrived, not the path) */
-  if (st->txseq > tx->seen_txseq && tx->txseq - st->txseq <= tx->txmask) {
-    tx->delay_ns = now - tx->txsend[st->txseq & tx->txmask];
+  if (txs > tx->seen_txseq && tx->txseq - txs <= tx->txmask) {
+    tx->delay_ns = now - tx->txsend[txs & tx->txmask];
     if (tx->delay_ns < tx->delay_min_ns) tx->delay_min_ns = tx->delay_ns;
     if (tx->delay_ns > tx->delay_max_ns) tx->delay_max_ns = tx->delay_ns;
   }
-  if (st->txseq > tx->seen_txseq) { tx->seen_txseq = st->txseq; tx->seen_moved_ns = now; }
+  if (txs > tx->seen_txseq) { tx->seen_txseq = txs; tx->seen_moved_ns = now; }
   uint64_t span = st->highest > st->base ? st->highest - st->base : 0;
   for (uint64_t i = 0; i < st->nwords; i++) {
     uint64_t miss = ~st->bits[i];
@@ -289,7 +318,7 @@ static inline void sr_tx_on_status(struct sr_tx *tx, const struct sr_status *st,
       miss &= miss - 1;
       if (b < tx->base || b >= tx->next) continue;
       uint64_t s = b % tx->nslots;
-      if (!tx->queued[s] && tx->last_txseq[s] < st->txseq) {   /* a later write arrived */
+      if (!tx->queued[s] && tx->last_txseq[s] < txs) {   /* a later write arrived */
         sr_tx_note_loss(tx, tx->last_txseq[s]);
         sr_tx_queue(tx, b);
         tx->nack_retx++;
@@ -305,7 +334,7 @@ static inline void sr_tx_on_status(struct sr_tx *tx, const struct sr_status *st,
    * the scan stops at the first block sent once and after the arrival. */
   for (uint64_t b = st->highest > tx->base ? st->highest : tx->base; b < tx->next; b++) {
     uint64_t s = b % tx->nslots;
-    if (tx->last_txseq[s] < st->txseq) {
+    if (tx->last_txseq[s] < txs) {
       if (!tx->queued[s]) {
         sr_tx_note_loss(tx, tx->last_txseq[s]);
         sr_tx_queue(tx, b);

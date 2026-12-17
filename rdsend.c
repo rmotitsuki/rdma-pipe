@@ -55,6 +55,8 @@
 
 #include <infiniband/verbs.h>
 
+#include "ucsr_verbs.h"
+
 /* TCP is a byte stream: one read()/write() is not guaranteed to transfer
  * an entire control structure. Return 0 only when all bytes are transferred. */
 static int read_full(int fd, void *buf, size_t len) {
@@ -90,6 +92,10 @@ struct rdma_params {
   uint32_t buf_size;
   uint32_t ring_size;
   uint64_t file_size;  /* 0 = unknown (stdin source) */
+  uint32_t transport;  /* TRANSPORT_RC or TRANSPORT_UC_SR */
+  uint32_t block;      /* UC-SR block size in bytes */
+  uint32_t status_us;  /* UC-SR status interval */
+  uint32_t pad;
 };
 
 static double now_sec(void) {
@@ -517,6 +523,233 @@ static int wait_cq_completion(struct ibv_cq *cq,
   }
 }
 
+/*
+ * UC-SR send loop (RDMA_TRANSPORT=uc-sr). Every block goes out as one UC
+ * RDMA WRITE with immediate (the block number) straight to its place in the
+ * receiver's buffer; statuses come back on the UC control QP; lost blocks
+ * are sent again from the same source (read slot or zero-copy mapping),
+ * which is kept until the receiver has every block of its chunk. Pacing is a
+ * token bucket at the rate chosen by the rate control (AIMD on our own loss
+ * and on queueing delay), never above the ceiling.
+ */
+struct ucsr_tx_args {
+  int verbose, zerocopy, adaptive;
+  struct ibv_pd *pd;
+  struct ibv_qp *dqp, *cqp;
+  struct ibv_cq *dcq, *ccq;
+  struct ibv_mr *mr, *src_mr;
+  char *send_base, *src_map;
+  struct reader_ctx *rc;        /* read slots (not zero-copy) */
+  uint32_t nslots;              /* read slots */
+  uint64_t file_size, chunks;
+  uint32_t buf_size, block, ring_size;
+  struct ucsr_info remote;
+  char *ctrl;                   /* status receive buffers (registered: ctrl_mr) */
+  struct ibv_mr *ctrl_mr;
+  size_t ctrl_buf;
+  double rtt_ms, ceiling_gbps;
+  uint64_t status_ns;
+};
+
+static int ucsr_post_ctrl_recv(struct ucsr_tx_args *a, int i) {
+  struct ibv_sge sge = { .addr = (uintptr_t)(a->ctrl + (size_t)i * a->ctrl_buf),
+                         .length = (uint32_t)a->ctrl_buf, .lkey = a->ctrl_mr->lkey };
+  struct ibv_recv_wr wr = { .wr_id = (uint64_t)i, .sg_list = &sge, .num_sge = 1 }, *bad;
+  int rc = ibv_post_recv(a->cqp, &wr, &bad);
+  if (rc) errno = rc;
+  return rc ? -1 : 0;
+}
+
+static int ucsr_send(struct ucsr_tx_args *a) {
+  uint64_t bpc = a->buf_size / a->block;
+  uint64_t nblocks = (a->file_size + a->block - 1) / a->block;
+  uint64_t nslots = ucsr_window_blocks(a->ring_size, a->buf_size, a->block);
+  uint64_t rtt_ns = (uint64_t)(a->rtt_ms > 0 ? a->rtt_ms * 1e6 : 1e6);
+  uint64_t interval = a->status_ns;
+  struct sr_tx tx;
+  if (sr_tx_init(&tx, nblocks, nslots, 2 * rtt_ns + 4 * interval)) {
+    fprintf(stderr, "rdsend: out of memory\n");
+    return -1;
+  }
+  tx.rx_limit = a->remote.limit;
+  struct sr_rc rc;
+  sr_rc_init(&rc, a->ceiling_gbps, 1, a->block, rtt_ns > 4 * interval ? rtt_ns : 4 * interval,
+             1000000000ull + 4 * rtt_ns);
+  if (a->verbose)
+    fprintf(stderr, "UC-SR send: %llu blocks of %u KiB, window %llu blocks (%.0f MiB), "
+            "rate %s %.1f Gb/s, status every %.1f ms, RTT %.2f ms\n",
+            (unsigned long long)nblocks, a->block / 1024U, (unsigned long long)nslots,
+            (double)nslots * a->block / 1048576.0, a->adaptive ? "adaptive, ceiling" : "fixed",
+            a->ceiling_gbps, interval / 1e6, a->rtt_ms);
+
+  struct ibv_send_wr wr[UCSR_POST_BATCH], *bad;
+  struct ibv_sge sge[UCSR_POST_BATCH];
+  struct ibv_wc wc[64];
+  uint64_t posted = 0, completed = 0, signaled = 0;
+  uint64_t ready = 0;                       /* chunks read, in order */
+  uint64_t freed = 0, free_target = 0, free_mark = 0;
+  double tokens = 0, max_tokens = 64.0 * a->block;
+  uint64_t t0 = ucsr_now_ns(), last_tok = t0, next_rto = t0 + interval;
+  uint64_t next_report = t0 + 1000000000ull, last_report = t0;
+  uint64_t watchdog = 20 * rtt_ns + 50 * interval;
+  if (watchdog < 5000000000ull) watchdog = 5000000000ull;
+  tx.last_status_ns = t0;
+  struct sr_tx last = tx;
+  int failed = 0;
+
+  while (tx.base < nblocks && !failed) {
+    uint64_t now = ucsr_now_ns();
+    /* statuses */
+    int cn = ibv_poll_cq(a->ccq, 64, wc);
+    if (cn < 0) { fprintf(stderr, "rdsend: ibv_poll_cq control failed\n"); failed = 1; break; }
+    for (int i = 0; i < cn; i++) {
+      if (wc[i].status != IBV_WC_SUCCESS) {
+        fprintf(stderr, "rdsend: status receive failed: %s\n", ibv_wc_status_str(wc[i].status));
+        failed = 1; break;
+      }
+      int idx = (int)wc[i].wr_id;
+      sr_tx_on_status(&tx, (struct sr_status *)(a->ctrl + (size_t)idx * a->ctrl_buf), now);
+      if (ucsr_post_ctrl_recv(a, idx)) {
+        fprintf(stderr, "rdsend: re-posting status receive failed: %s\n", strerror(errno));
+        failed = 1; break;
+      }
+    }
+    if (failed) break;
+    if (now - tx.last_status_ns > watchdog) {
+      fprintf(stderr, "rdsend: no status from the receiver for %.1f s; giving up\n",
+              (now - tx.last_status_ns) / 1e9);
+      failed = 1; break;
+    }
+    /* send completions (every UCSR_SIG_EVERY-th write is signaled) */
+    int n = ibv_poll_cq(a->dcq, 64, wc);
+    if (n < 0) { fprintf(stderr, "rdsend: ibv_poll_cq data failed\n"); failed = 1; break; }
+    for (int i = 0; i < n; i++) {
+      if (wc[i].status != IBV_WC_SUCCESS) {
+        fprintf(stderr, "rdsend: data write failed: %s\n", ibv_wc_status_str(wc[i].status));
+        failed = 1; break;
+      }
+      completed = wc[i].wr_id;
+    }
+    if (failed) break;
+
+    /* Read slots: new blocks only from chunks already read; a chunk's slot is
+     * released once the receiver has all its blocks and every write posted
+     * before that point has completed (none still reads from the slot). */
+    if (!a->zerocopy) {
+      while (ready < a->chunks &&
+             __atomic_load_n(&a->rc->slot_seq[ready % a->nslots], __ATOMIC_ACQUIRE) == ready + 1)
+        ready++;
+      tx.src_limit = ready >= a->chunks ? nblocks : ready * bpc;
+      uint64_t acked = tx.base >= nblocks ? a->chunks : tx.base / bpc;
+      if (free_target > freed && completed >= free_mark) {
+        freed = free_target;
+        __atomic_store_n(&a->rc->freed, freed, __ATOMIC_RELEASE);
+      }
+      if (acked > free_target && free_target == freed) { free_target = acked; free_mark = posted; }
+      int rerr = __atomic_load_n(&a->rc->err, __ATOMIC_ACQUIRE);
+      if (rerr) {
+        fprintf(stderr, "rdsend: file read failed at offset %llu: %s\n",
+                (unsigned long long)a->rc->err_offset, strerror(rerr));
+        failed = 1; break;
+      }
+    }
+
+    if (now >= next_rto) { sr_tx_rto_scan(&tx, now); next_rto = now + interval; }
+    if (a->adaptive) sr_rc_tick(&rc, &tx, now);
+    double rate = a->adaptive ? rc.rate_gbps : a->ceiling_gbps;
+    tokens += (now - last_tok) * rate / 8;
+    if (tokens > max_tokens) tokens = max_tokens;
+    last_tok = now;
+
+    int k = 0, idle = 0;
+    while (k < UCSR_POST_BATCH && posted + k - completed < UCSR_SQ_DEPTH - UCSR_POST_BATCH &&
+           tokens >= a->block) {
+      uint64_t b = sr_tx_pick(&tx);
+      if (b == UINT64_MAX) { idle = 1; break; }
+      sr_tx_sent(&tx, b, now);
+      uint64_t c = b / bpc, off = b * (uint64_t)a->block;
+      uint32_t len = a->file_size - off < a->block ? (uint32_t)(a->file_size - off) : a->block;
+      tokens -= a->block;
+      char *src = a->zerocopy ? a->src_map + off
+                              : a->send_base + (size_t)(c % a->nslots) * a->buf_size + (b % bpc) * a->block;
+      uint64_t raddr = a->remote.ring_slots
+          ? a->remote.addr + (c % a->remote.ring_slots) * (uint64_t)a->buf_size + (b % bpc) * a->block
+          : a->remote.addr + off;
+      sge[k] = (struct ibv_sge){ .addr = (uintptr_t)src, .length = len,
+                                 .lkey = a->zerocopy ? a->src_mr->lkey : a->mr->lkey };
+      memset(&wr[k], 0, sizeof(wr[k]));
+      wr[k].wr_id = posted + k + 1;
+      wr[k].sg_list = &sge[k];
+      wr[k].num_sge = 1;
+      wr[k].opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+      wr[k].imm_data = htonl((uint32_t)b);
+      wr[k].wr.rdma.remote_addr = raddr;
+      wr[k].wr.rdma.rkey = a->remote.rkey;
+      if ((posted + k + 1) % UCSR_SIG_EVERY == 0) {
+        wr[k].send_flags = IBV_SEND_SIGNALED;
+        signaled = posted + k + 1;
+      }
+      if (k) wr[k - 1].next = &wr[k];
+      k++;
+    }
+    if (k) {
+      /* Nothing more to send for now: signal the last write, so its
+       * completion arrives and the read slots it used can be released (with
+       * only every 16th write signaled, the reader could wait forever). */
+      if (idle) { wr[k - 1].send_flags = IBV_SEND_SIGNALED; signaled = posted + k; }
+      int prc = ibv_post_send(a->dqp, wr, &bad);
+      if (prc) { fprintf(stderr, "rdsend: posting writes failed: %s\n", strerror(prc)); failed = 1; break; }
+      posted += k;
+    } else if (idle && signaled < posted && posted - completed < UCSR_SQ_DEPTH - 1) {
+      /* Idle after an unsignaled write: a signaled zero-length write (no
+       * immediate, nothing reaches the receiver's queue) flushes completions. */
+      struct ibv_send_wr z;
+      memset(&z, 0, sizeof(z));
+      z.wr_id = posted + 1;
+      z.opcode = IBV_WR_RDMA_WRITE;
+      z.send_flags = IBV_SEND_SIGNALED;
+      z.wr.rdma.remote_addr = a->remote.addr;
+      z.wr.rdma.rkey = a->remote.rkey;
+      int prc = ibv_post_send(a->dqp, &z, &bad);
+      if (prc) { fprintf(stderr, "rdsend: posting a flush write failed: %s\n", strerror(prc)); failed = 1; break; }
+      posted++;
+      signaled = posted;
+    }
+
+    if (a->verbose && now >= next_report) {
+      double dt = (now - last_report) / 1e9;
+      uint64_t sent = (tx.tx_new + tx.tx_retx) - (last.tx_new + last.tx_retx);
+      uint64_t lost = (tx.nack_retx + tx.rto_retx) - (last.nack_retx + last.rto_retx);
+      fprintf(stderr, "Progress: %.2f GiB acknowledged; %.1f Gb/s goodput, %.1f Gb/s offered; "
+              "lost %llu blocks (%.3f%%); rate %.1f Gb/s; delay %.1f-%.1f ms\n",
+              (double)tx.base * a->block / 1073741824.0,
+              (tx.base - last.base) * (double)a->block * 8 / dt / 1e9,
+              sent * (double)a->block * 8 / dt / 1e9, (unsigned long long)lost,
+              sent ? 100.0 * lost / sent : 0.0, rate,
+              tx.delay_min_ns == UINT64_MAX ? 0.0 : tx.delay_min_ns / 1e6, tx.delay_max_ns / 1e6);
+      tx.delay_min_ns = UINT64_MAX;
+      tx.delay_max_ns = 0;
+      last = tx;
+      last_report = now;
+      next_report = now + 1000000000ull;
+    }
+  }
+  if (a->verbose) {
+    fprintf(stderr, "UC-SR send: %llu new + %llu retransmitted blocks (%llu by NACK, %llu by timeout); "
+            "delivered after 1/2/3/4+ transmissions: %llu / %llu / %llu / %llu\n",
+            (unsigned long long)tx.tx_new, (unsigned long long)tx.tx_retx,
+            (unsigned long long)tx.nack_retx, (unsigned long long)tx.rto_retx,
+            (unsigned long long)tx.retx_hist[0], (unsigned long long)tx.retx_hist[1],
+            (unsigned long long)tx.retx_hist[2], (unsigned long long)tx.retx_hist[3]);
+    if (a->adaptive)
+      fprintf(stderr, "UC-SR rate control: %llu epochs, %llu cuts, %llu increases; final rate %.1f Gb/s\n",
+              (unsigned long long)rc.epochs, (unsigned long long)rc.decreases,
+              (unsigned long long)rc.increases, rc.rate_gbps);
+  }
+  sr_tx_free(&tx);
+  return failed ? -1 : 0;
+}
+
 int main(int argc, char *argv[]) {
   double _ts0 = now_sec();
   struct ibv_context *ctx = NULL;
@@ -666,6 +899,43 @@ int main(int argc, char *argv[]) {
     }
   }
 
+  /*
+   * RDMA_TRANSPORT = rc (default) | uc-sr. uc-sr: UC writes of blocks with
+   * selective repeat and rate control in software, for lossy long paths where
+   * RC's go-back-N collapses. Regular files only.
+   *   RDMA_UCSR_BLOCK_KB   block size (16; power of two, 4..1024)
+   *   RDMA_UCSR_RATE_GBPS  rate ceiling and start (default: interface speed)
+   *   RDMA_UCSR_ADAPTIVE   1 (default): AIMD on own loss and queueing delay;
+   *                        0: fixed rate at the ceiling
+   *   RDMA_UCSR_STATUS_MS  receiver status interval (5)
+   */
+  int ucsr = 0, ucsr_adaptive = 1;
+  double ucsr_rate = 0.0, ucsr_status_ms = 5.0;
+  uint32_t ucsr_block = 16384;
+  {
+    const char *tr = getenv("RDMA_TRANSPORT");
+    if (tr && *tr) {
+      if (strcmp(tr, "uc-sr") == 0) ucsr = 1;
+      else if (strcmp(tr, "rc") != 0) {
+        fprintf(stderr, "rdsend: RDMA_TRANSPORT must be rc or uc-sr\n");
+        return EXIT_FAILURE;
+      }
+    }
+    if (ucsr && params.file_size == 0) {
+      fprintf(stderr, "rdsend: RDMA_TRANSPORT=uc-sr needs a regular file; using rc for this stream\n");
+      ucsr = 0;
+    }
+    const char *e;
+    if ((e = getenv("RDMA_UCSR_BLOCK_KB")) && *e) ucsr_block = (uint32_t)strtoul(e, NULL, 10) * 1024U;
+    if ((e = getenv("RDMA_UCSR_RATE_GBPS")) && *e) ucsr_rate = atof(e);
+    if ((e = getenv("RDMA_UCSR_ADAPTIVE")) && *e) ucsr_adaptive = strcmp(e, "0") != 0 && strcmp(e, "off") != 0;
+    if ((e = getenv("RDMA_UCSR_STATUS_MS")) && *e) ucsr_status_ms = atof(e);
+    if (ucsr && (ucsr_status_ms < 0.1 || ucsr_status_ms > 1000 || ucsr_rate < 0)) {
+      fprintf(stderr, "rdsend: invalid RDMA_UCSR_STATUS_MS or RDMA_UCSR_RATE_GBPS\n");
+      return EXIT_FAILURE;
+    }
+  }
+
   /* Connect TCP and send params to rdrecv before allocating buffers.
    * This lets rdrecv allocate the right size ring immediately. */
   struct sockaddr_in addr = {
@@ -718,6 +988,7 @@ int main(int argc, char *argv[]) {
     if (lg && *lg && atof(lg) > 0) { gbps = atof(lg); rate_src = "RDMA_LINK_GBPS"; }
     else if (gbps <= 0) { gbps = 100.0; rate_src = "assumed; set RDMA_LINK_GBPS"; }
     double bdp = rtt > 0 ? gbps * 1e9 / 8.0 * rtt / 1000.0 : 0.0;
+    if (ucsr_rate <= 0) ucsr_rate = gbps;
     double target = 1.5 * bdp;
     const double MiB = 1024.0 * 1024.0;
     const char *how = "defaults (RDMA_AUTO=0)";
@@ -758,6 +1029,19 @@ int main(int argc, char *argv[]) {
               window / MiB, bdp / MiB, window * 8.0 / (rtt / 1000.0) / 1e9);
   }
   uint32_t buf_size = params.buf_size;
+  if (ucsr) {
+    if (!ucsr_block_ok(ucsr_block, buf_size)) {
+      fprintf(stderr, "rdsend: RDMA_UCSR_BLOCK_KB must be a power of two from 4 to 1024 "
+              "that divides the chunk size (%u KiB)\n", buf_size / 1024U);
+      return EXIT_FAILURE;
+    }
+    params.transport = TRANSPORT_UC_SR;
+    params.block = ucsr_block;
+    params.status_us = (uint32_t)(ucsr_status_ms * 1000.0);
+    if (verbose)
+      fprintf(stderr, "Transport: UC-SR (%u KiB blocks, rate %s %.1f Gb/s, status every %.1f ms)\n",
+              ucsr_block / 1024U, ucsr_adaptive ? "adaptive up to" : "fixed at", ucsr_rate, ucsr_status_ms);
+  }
 
   int params_sent = write_full(tcp_sock, &params, sizeof(params));
   if (params_sent != 0) {
@@ -919,6 +1203,41 @@ int main(int argc, char *argv[]) {
     return 115;
   }
 
+  /* UC-SR: data and control UC QPs on their own (busy-polled) CQs, and the
+   * status receive buffers. */
+  struct ibv_cq *ucsr_dcq = NULL, *ucsr_ccq = NULL;
+  struct ibv_qp *ucsr_dqp = NULL, *ucsr_cqp = NULL;
+  struct ibv_mr *ucsr_cmr = NULL;
+  char *ucsr_ctrl = NULL;
+  size_t ucsr_cbuf = 0;
+  if (ucsr) {
+    uint64_t ns = ucsr_window_blocks(params.ring_size, buf_size, ucsr_block);
+    ucsr_cbuf = (sr_status_max(ns) + 63) & ~(size_t)63;
+    size_t clen = (ucsr_cbuf * UCSR_CTRL_RECV_BUFS + 4095) & ~(size_t)4095;
+    ucsr_ctrl = aligned_alloc(4096, clen);
+    if (ucsr_ctrl) ucsr_cmr = ibv_reg_mr(pd, ucsr_ctrl, clen, IBV_ACCESS_LOCAL_WRITE);
+    ucsr_dcq = ibv_create_cq(ctx, UCSR_SQ_DEPTH, NULL, NULL, 0);
+    ucsr_ccq = ibv_create_cq(ctx, 256, NULL, NULL, 0);
+    if (ucsr_dcq && ucsr_ccq) {
+      ucsr_dqp = ucsr_create_uc_qp(pd, ucsr_dcq, UCSR_SQ_DEPTH, 1);
+      ucsr_cqp = ucsr_create_uc_qp(pd, ucsr_ccq, 1, UCSR_CTRL_RECV_BUFS);
+    }
+    if (!ucsr_cmr || !ucsr_dqp || !ucsr_cqp ||
+        ucsr_to_init(ucsr_dqp, port_num, 0) || ucsr_to_init(ucsr_cqp, port_num, 0)) {
+      fprintf(stderr, "rdsend: UC-SR setup failed: %s\n", strerror(errno));
+      return EXIT_FAILURE;
+    }
+    for (int i = 0; i < UCSR_CTRL_RECV_BUFS; i++) {
+      struct ibv_sge cs = { .addr = (uintptr_t)(ucsr_ctrl + (size_t)i * ucsr_cbuf),
+                            .length = (uint32_t)ucsr_cbuf, .lkey = ucsr_cmr->lkey };
+      struct ibv_recv_wr cw = { .wr_id = (uint64_t)i, .sg_list = &cs, .num_sge = 1 }, *cb;
+      if (ibv_post_recv(ucsr_cqp, &cw, &cb)) {
+        fprintf(stderr, "rdsend: posting status receives failed\n");
+        return EXIT_FAILURE;
+      }
+    }
+  }
+
   /* Exchange QP info over the same TCP connection */
   uint32_t local_psn = (uint32_t)(lrand48() & 0xFFFFFF);
   struct qp_info local_info = {
@@ -941,6 +1260,25 @@ int main(int argc, char *argv[]) {
   }
   /* Read the RTT while the control socket is still open (more samples now). */
   double ctrl_rtt_ms = tcp_rtt_ms(tcp_sock);
+  struct ucsr_info ucsr_remote = {0};
+  if (ucsr) {
+    struct ucsr_info li = {
+      .data_qpn = ucsr_dqp->qp_num, .ctl_qpn = ucsr_cqp->qp_num,
+      .data_psn = (uint32_t)(lrand48() & 0xFFFFFF), .ctl_psn = (uint32_t)(lrand48() & 0xFFFFFF),
+    };
+    if (read_full(tcp_sock, &ucsr_remote, sizeof(ucsr_remote)) || write_full(tcp_sock, &li, sizeof(li))) {
+      fprintf(stderr, "rdsend: UC-SR handshake failed\n");
+      return EXIT_FAILURE;
+    }
+    int r1 = ucsr_to_rts(ucsr_dqp, port_num, gid_idx, &remote_info.gid, ucsr_remote.data_qpn,
+                         ucsr_remote.data_psn, li.data_psn);
+    int r2 = ucsr_to_rts(ucsr_cqp, port_num, gid_idx, &remote_info.gid, ucsr_remote.ctl_qpn,
+                         ucsr_remote.ctl_psn, li.ctl_psn);
+    if (r1 || r2) {
+      fprintf(stderr, "rdsend: UC-SR QPs to RTS failed: %s\n", strerror(r1 ? r1 : r2));
+      return EXIT_FAILURE;
+    }
+  }
   close(tcp_sock);
 
   // Move QP to RTR
@@ -1111,6 +1449,20 @@ int main(int argc, char *argv[]) {
     uint64_t posted = 0, sends_done = 0, acks_done = 0;
     double read_stall = 0.0, stall_start = 0.0;
     int failed = 0;
+    if (ucsr) {
+      struct ucsr_tx_args ua = {
+        .verbose = verbose, .zerocopy = zerocopy, .adaptive = ucsr_adaptive, .pd = pd,
+        .dqp = ucsr_dqp, .cqp = ucsr_cqp, .dcq = ucsr_dcq, .ccq = ucsr_ccq,
+        .mr = mr, .src_mr = src_mr, .send_base = send_base, .src_map = src_map, .rc = &rc,
+        .nslots = nslots, .file_size = params.file_size, .chunks = chunks,
+        .buf_size = buf_size, .block = ucsr_block, .ring_size = params.ring_size,
+        .remote = ucsr_remote, .ctrl = ucsr_ctrl, .ctrl_mr = ucsr_cmr, .ctrl_buf = ucsr_cbuf,
+        .rtt_ms = ctrl_rtt_ms, .ceiling_gbps = ucsr_rate,
+        .status_ns = (uint64_t)params.status_us * 1000ull,
+      };
+      failed = ucsr_send(&ua) != 0;
+      if (!failed) total_bytes = params.file_size;
+    } else
     while (acks_done < chunks || sends_done < chunks) {
       /* Post every chunk that is read and fits in the window. */
       while (posted < chunks && posted - acks_done < window &&

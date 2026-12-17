@@ -145,6 +145,11 @@ Sender (`rdsend`, sent to the receiver during the handshake):
 | `RDSEND_ZEROCOPY_MR` | `odp` | Zero-copy source registration: `odp` (immediate; threads prefetch) or `pinned` (threads populate, then the file is pinned). |
 | `RDSEND_ZEROCOPY_THREADS` | 8 | Threads that fault in / prefetch the zero-copy source. |
 | `RDSEND_READ_THREADS` | 8 | Reader threads; each reads one whole chunk (O_DIRECT when possible), so several chunks are read concurrently. |
+| `RDMA_TRANSPORT` | `rc` | `uc-sr`: UC writes with selective repeat and rate control in software (see below). Regular files only; a stream falls back to `rc`. |
+| `RDMA_UCSR_BLOCK_KB` | 16 | `uc-sr` block size (power of two, 4..1024 KiB, dividing the chunk size). One lost packet costs one block. |
+| `RDMA_UCSR_RATE_GBPS` | interface speed | `uc-sr` rate ceiling and starting rate. |
+| `RDMA_UCSR_ADAPTIVE` | 1 | `uc-sr` rate control: AIMD on the sender's own loss (cut above 2%, grow below 0.5%) and on queueing delay. `0` = fixed rate at the ceiling. |
+| `RDMA_UCSR_STATUS_MS` | 5 | `uc-sr` receiver status interval. |
 
 Receiver (`rdrecv`, zero-copy file path):
 
@@ -159,6 +164,33 @@ Receiver (`rdrecv`, zero-copy file path):
 | `RDRECV_PREFAULT` | `ahead` | `ahead`: worker threads allocate destination pages and prefetch NIC translations ahead of the receive window. `upfront`: do it for the whole file before the transfer (reported as setup). `off`: let ODP fault pages in during the transfer. |
 | `RDRECV_PREFAULT_THREADS` | 8 | Prefault worker threads. |
 | `RDRECV_PREFAULT_AHEAD` | 64 | Maximum chunks prefaulted beyond the last completed one (`0` = unlimited). |
+
+### UC-SR transport (`RDMA_TRANSPORT=uc-sr`)
+
+RC recovers from a lost packet with go-back-N: everything after it is sent
+again, and on a long, lossy path (SC26: 146 ms RTT, a low-priority class that
+drops above its share) a 70 Gb/s transfer collapsed to 2 Gb/s. UC-SR keeps
+the same zero-copy placement but recovers in software:
+
+- data: a UC queue pair, one RDMA WRITE with immediate per block (16 KiB),
+  straight to the block's place in the destination (mapped file or direct-mode
+  ring slot); the immediate is the block number;
+- control: a second UC queue pair; the receiver sends a status (lowest
+  missing block, bitmap of what arrived, last block that arrived, how far its
+  memory is ready) every 5 ms and on each new gap;
+- the sender resends a block once something sent after it has arrived (writes
+  on one queue pair arrive in order), and after a timeout only at the tail;
+- the rate starts at the ceiling and follows the sender's own loss and the
+  queueing delay;
+- the key, its ACK and the end-of-stream sentinel still go over RC.
+
+Set it on the sender only (the receiver follows); both sides must be built
+from the same version. The state machine is `uc_sr_core.h`; `bench/` has the
+benchmark (`uc_sr_bw`) and the simulated-path test (`make bench-test`) used to
+develop it, and the lab results. Limits: one queue pair (about one core per
+side at 75 Gb/s with 16 KiB blocks); the loss rule assumes the path does not
+reorder (the benchmark's receiver counts reordering); with `RDRECV_PREFAULT=off`
+on an ODP destination, page faults drop blocks, which are then resent.
 
 With `-v`, both sides report the same transfer interval (from key
 verification to the end-of-stream sentinel); the receiver additionally

@@ -15,7 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
-#include "uc_sr_core.h"
+#include "../uc_sr_core.h"
 
 struct cfg {
   const char *name;
@@ -35,6 +35,8 @@ struct cfg {
   double cap2_gbps, cap2_from_s, cap2_to_s;   /* capacity cap2 during [from, to) */
   int rc;                 /* rate control on */
   uint64_t seed;
+  int no_txseq;           /* writes carry no transmission number (rdsend) */
+  uint64_t credit;        /* receiver takes at most base + credit blocks (0 = all) */
 };
 
 struct ev { uint64_t t, b, txseq; };
@@ -65,6 +67,7 @@ static struct result run(const struct cfg *c, int verbose) {
   sr_rx_init(&rx, nblocks, nslots);
   uint64_t rto = 2 * rtt_ns + 4 * interval;
   sr_tx_init(&tx, nblocks, nslots, rto);
+  if (c->credit) { tx.rx_limit = c->credit; rx.limit = c->credit; }
   sr_loss_init(&l, c->loss, c->burst, c->seed ? c->seed * 7919 : 12345);
   sr_loss_init(&cl, c->ctrl_loss, 1, 777);
   uint64_t epoch = rtt_ns > 4 * interval ? rtt_ns : 4 * interval;
@@ -92,7 +95,8 @@ static struct result run(const struct cfg *c, int verbose) {
     else if (t - last_progress > 10000000000ull) { stalled = 1; break; }
     /* 1. data arrivals */
     while (qh != qt && q[qh].t <= t) {
-      sr_rx_on_block(&rx, q[qh].b, q[qh].txseq);
+      sr_rx_on_block(&rx, q[qh].b, c->no_txseq ? 0 : q[qh].txseq);
+      if (c->credit) rx.limit = rx.base + c->credit;
       qh = (qh + 1) % qcap;
     }
     /* 2. receiver status */
@@ -171,7 +175,7 @@ static struct result run(const struct cfg *c, int verbose) {
   res.dropped = drops; res.dups = rx.dups; res.stale = rx.stale; res.skipped = rx.skipped;
   res.sent = tx.tx_new + tx.tx_retx;
   res.final_rate = rc.rate_gbps; res.decreases = rc.decreases;
-  res.ok = rx.base == nblocks && rx.dups == 0 && rx.reordered == 0 && rx.received == nblocks && tx.base == nblocks &&
+  res.ok = tx.next <= (c->credit ? rx.limit : nblocks) && rx.base == nblocks && rx.dups == 0 && rx.reordered == 0 && rx.received == nblocks && tx.base == nblocks &&
            rx.skipped <= drops && !stalled;
   if (verbose) {
     printf("%-34s goodput %6.2f Gb/s (%5.1f%% of %.0f) %5.1f s, loss %6.3f%%, retx %lu (nack %lu rto %lu), dups %lu",
@@ -258,6 +262,35 @@ int main(int argc, char **argv) {
       if (!r.ok) { bad++; c.name = "tail stress (failed seed)"; run(&c, 1); }
     }
     printf("tail stress: %d of 20 seeds failed\n", bad);
+    fail |= bad != 0;
+  }
+
+  /* rdsend cannot add a header to file data: the receiver reports the block
+   * that arrived last and the sender looks up its transmission number */
+  printf("-- no transmission number in the writes (rdsend / rdrecv)\n");
+  c = base("1e-2, header-less", 60, 146, 16, 3, 1e-2, 1, 10); c.no_txseq = 1;
+  r = run(&c, 1); fail |= !r.ok;
+  c = base("5e-2 x 64, header-less", 60, 146, 16, 4, 5e-2, 64, 10); c.no_txseq = 1;
+  r = run(&c, 1); fail |= !r.ok;
+  c = base("circuit, rate control, header-less", 90, 146, 16, 3, 0, 1, 40); c.cap_gbps = 80;
+  c.rc = 1; c.no_txseq = 1;
+  r = run(&c, 1); fail |= !r.ok || r.goodput_gbps < 0.9 * 80;
+  c = base("lab 100 ms queue, -A, header-less", 90, 0.11, 16, 0, 0, 1, 100); c.window_mib = 2048;
+  c.cap_gbps = 80; c.queue_ms = 100; c.rc = 1; c.no_txseq = 1;
+  r = run(&c, 1); fail |= !r.ok;
+  /* receiver credit (ring being written to disk): 64 MiB beyond base */
+  c = base("1e-2, credit 4096 blocks, header-less", 60, 146, 16, 3, 1e-2, 1, 10); c.no_txseq = 1;
+  c.credit = 4096;
+  r = run(&c, 1); fail |= !r.ok;
+  {
+    int bad = 0;
+    for (int seed = 1; seed <= 20; seed++) {
+      c = base("tail stress, header-less", 90, 0.11, 16, 0, 0.2, 64, 0.5); c.window_mib = 64;
+      c.seed = seed; c.no_txseq = 1;
+      r = run(&c, 0);
+      if (!r.ok) { bad++; run(&c, 1); }
+    }
+    printf("tail stress, header-less: %d of 20 seeds failed\n", bad);
     fail |= bad != 0;
   }
 
