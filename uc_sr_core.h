@@ -391,8 +391,8 @@ static inline void sr_tx_rto_scan(struct sr_tx *tx, uint64_t now) {
  * Queueing delay is a second, earlier signal where the path has a buffer
  * (the lab's shaper queues up to 100 ms before it drops; the SC circuit's
  * class has none, so there it stays at zero): delay above the lowest seen
- * by more than q_hi (30 ms) cuts the rate by 5%, above q_lo (10 ms) holds
- * it. The delay sample carries up to one status interval of noise.
+ * by more than q_hi (30 ms) cuts the rate to 2% below what got through
+ * (at most 5% per epoch), above q_lo (10 ms) holds it. The delay sample carries up to one status interval of noise.
  * The next epoch starts when the previous one is judged, so a decrease is
  * never judged on traffic sent before it (one decrease per round trip).
  * Losses not caused by congestion (random loss above hi) also decrease the
@@ -472,8 +472,13 @@ static inline void sr_rc_tick(struct sr_rc *rc, struct sr_tx *tx, uint64_t now) 
     if (rc->rate_gbps < rc->min_gbps) rc->rate_gbps = rc->min_gbps;
     rc->decreases++;
     rc->clean = 0;
-  } else if (qd > rc->q_hi_ns) {           /* queue building: back off gently */
-    rc->rate_gbps *= 0.95;
+  } else if (qd > rc->q_hi_ns) {
+    /* A queue is building, so the bottleneck is saturated and what got
+     * through is its rate: go a little below it, at most 5% per epoch (the
+     * delay lags by a round trip, so repeated 5% cuts would undershoot). */
+    double r = delivered * (1 - rc->margin);
+    if (r < rc->rate_gbps * 0.95) r = rc->rate_gbps * 0.95;
+    if (r < rc->rate_gbps) rc->rate_gbps = r;
     if (rc->rate_gbps < rc->min_gbps) rc->rate_gbps = rc->min_gbps;
     rc->decreases++;
     rc->clean = 0;

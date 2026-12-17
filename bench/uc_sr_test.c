@@ -252,6 +252,10 @@ int main(int argc, char **argv) {
 
   /* lab run that hung: the last new blocks lost while only retransmissions
    * of lower blocks still arrive (window full, deep queue, heavy loss) */
+  /* international loop: 233 ms, the same 80G shaper with its 100 ms queue */
+  c = base("loop 233 ms, 100 ms queue, -A 85", 85, 233, 16, 3.5, 0, 1, 200); c.cap_gbps = 80;
+  c.queue_ms = 100; c.rc = 1;
+  r = run(&c, 1); fail |= !r.ok;
   printf("-- tail: heavy loss at the end of short transfers, 20 seeds\n");
   {
     int bad = 0;

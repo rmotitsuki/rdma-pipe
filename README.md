@@ -184,6 +184,11 @@ the same zero-copy placement but recovers in software:
   queueing delay;
 - the key, its ACK and the end-of-stream sentinel still go over RC.
 
+The automatic window targets 3 × BDP for uc-sr (1.5 × for rc), up to 8 GiB
+(32 MiB × 256): with less, each lost block stops the sender for about one
+round trip. On the 233 ms international loop, 2 GiB gave 59.8 Gb/s and 6 GiB
+75.3 Gb/s. The receiver pins that much memory in direct mode.
+
 Set it on the sender only (the receiver follows); both sides must be built
 from the same version. The state machine is `uc_sr_core.h`; `bench/` has the
 benchmark (`uc_sr_bw`) and the simulated-path test (`make bench-test`) used to

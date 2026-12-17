@@ -777,7 +777,7 @@ int main(int argc, char *argv[]) {
   double transfer_start = 0.0, last_report_time = 0.0;
   uint64_t last_report_bytes = 0;
   int wr_id = 1, more_to_send = 1;
-  uint32_t buf_len = 0;
+  size_t buf_len = 0;
 
   char *host, *ports;
   int port;
@@ -989,13 +989,20 @@ int main(int argc, char *argv[]) {
     else if (gbps <= 0) { gbps = 100.0; rate_src = "assumed; set RDMA_LINK_GBPS"; }
     double bdp = rtt > 0 ? gbps * 1e9 / 8.0 * rtt / 1000.0 : 0.0;
     if (ucsr_rate <= 0) ucsr_rate = gbps;
-    double target = 1.5 * bdp;
+    /* uc-sr: a lost block holds the window for about one RTT while it is
+     * resent, so it needs 2-3 x BDP to keep sending meanwhile (international
+     * loop, 233 ms: 0.9 x BDP gave 59.8 Gb/s, 2.6 x BDP 75.3). */
+    double target = (ucsr ? 3.0 : 1.5) * bdp;
     const double MiB = 1024.0 * 1024.0;
     const char *how = "defaults (RDMA_AUTO=0)";
     if (auto_enabled() && !buf_from_env && !ring_from_env) {
       if (target <= 256.0 * MiB) {
         params.buf_size = 4U * 1024U * 1024U;
         params.ring_size = 64;
+      } else if (ucsr && target > 224.0 * 16.0 * MiB) {
+        params.buf_size = 32U * 1024U * 1024U;      /* up to 8 GiB */
+        double r = target / (32.0 * MiB);
+        params.ring_size = r > 255.0 ? 256U : (uint32_t)r + 1U;
       } else {
         params.buf_size = 16U * 1024U * 1024U;
         double r = target / (16.0 * MiB);
@@ -1072,15 +1079,13 @@ int main(int argc, char *argv[]) {
     read_ahead = (uint32_t)ra;
   }
   uint32_t nslots = params.ring_size + (params.file_size > 0 && !zerocopy ? read_ahead : 0);
-  if ((uint64_t)buf_size * nslots + params.ring_size * 4ULL > UINT32_MAX) {
-    fprintf(stderr, "rdsend: RDMA buffer ring is too large (%u slots of %u bytes)\n",
-            nslots, buf_size);
-    return EXIT_FAILURE;
-  }
-  buf_len = buf_size * nslots + params.ring_size * 4U;
+  /* uc-sr with a zero-copy source sends straight from the mapping: the send
+   * buffer only carries the key and the sentinel (its window can be 8 GiB). */
+  if (ucsr && zerocopy) nslots = 1;
+  buf_len = (size_t)buf_size * nslots + params.ring_size * 4U;
   buf = mmap(NULL, buf_len, PROT_READ | PROT_WRITE,
              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (buf == MAP_FAILED) { fprintf(stderr, "rdsend: mmap of %u-byte send buffer failed: %s\n", buf_len, strerror(errno)); return 113; }
+  if (buf == MAP_FAILED) { fprintf(stderr, "rdsend: mmap of %zu-byte send buffer failed: %s\n", buf_len, strerror(errno)); return 113; }
   madvise(buf, buf_len, MADV_HUGEPAGE);
   memset(buf, 0, buf_len);  /* prefault before ibv_reg_mr */
   buf2 = (uint32_t *)(((char *)buf) + buf_size);
@@ -1109,7 +1114,7 @@ int main(int argc, char *argv[]) {
   if (ibv_req_notify_cq(cq, 0)) { fprintf(stderr, "rdsend: ibv_req_notify_cq failed: %s\n", strerror(errno)); return 112; }
 
   mr = ibv_reg_mr(pd, buf, buf_len, IBV_ACCESS_LOCAL_WRITE);
-  if (!mr) { fprintf(stderr, "rdsend: ibv_reg_mr failed for %u-byte buffer: %s; check RLIMIT_MEMLOCK and pinned-memory limits\n", buf_len, strerror(errno)); return 99; }
+  if (!mr) { fprintf(stderr, "rdsend: ibv_reg_mr failed for %zu-byte buffer: %s; check RLIMIT_MEMLOCK and pinned-memory limits\n", buf_len, strerror(errno)); return 99; }
 
   if (zerocopy) {
     /*
@@ -1159,6 +1164,11 @@ int main(int argc, char *argv[]) {
         prep_s = zc_prepare(&z, zthreads);
       }
       TS("zero-copy prefetch done");
+    }
+    if (!src_mr && ucsr) {
+      fprintf(stderr, "rdsend: zero-copy registration of the source failed (%s); "
+              "rerun with RDSEND_ZEROCOPY=off\n", strerror(errno));
+      return EXIT_FAILURE;
     }
     if (!src_mr) {
       fprintf(stderr, "rdsend: zero-copy registration of the source failed (%s); "
