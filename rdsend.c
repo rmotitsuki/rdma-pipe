@@ -64,6 +64,7 @@ static int read_full(int fd, void *buf, size_t len) {
   while (done < len) {
     ssize_t n = read(fd, (char *)buf + done, len - done);
     if (n < 0 && errno == EINTR) continue;
+    if (n == 0) errno = 0;   /* peer closed: no errno (a stale one misled, e.g. "No space left on device") */
     if (n <= 0) return -1;
     done += (size_t)n;
   }
