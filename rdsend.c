@@ -87,6 +87,9 @@ struct qp_info {
   uint32_t qpn;
   uint32_t psn;
   union ibv_gid gid;
+  uint32_t window;  /* receiver: chunks it takes in flight (0 = as asked);
+                       smaller than asked when its disk is the bottleneck */
+  uint32_t pad;
 };
 
 /* Sent by rdsend to rdrecv before RDMA setup so rdrecv can allocate correctly */
@@ -1307,6 +1310,15 @@ int main(int argc, char *argv[]) {
   if (n != 0) {
     fprintf(stderr, "rdsend: TCP QP handshake write failed: %s\n", strerror(errno));
     return 117;
+  }
+  /* The receiver may take a smaller window than asked (its disk is the
+   * bottleneck; see RDRECV_RING): keep no more than that in flight. */
+  if (params.file_size > 0 && remote_info.window >= 2 && remote_info.window < params.ring_size) {
+    if (verbose)
+      fprintf(stderr, "Window: the receiver takes %u chunks (%.0f MiB) instead of %u: "
+              "its disk is the bottleneck\n", remote_info.window,
+              (double)remote_info.window * buf_size / 1048576.0, params.ring_size);
+    params.ring_size = remote_info.window;
   }
   /* Read the RTT while the control socket is still open (more samples now). */
   double ctrl_rtt_ms = tcp_rtt_ms(tcp_sock);

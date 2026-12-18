@@ -161,6 +161,7 @@ Receiver (`rdrecv`, zero-copy file path):
 | `RDRECV_FALLOCATE` | `auto` | Reserve the destination blocks with `fallocate` before the transfer. `auto` = on unless the destination is tmpfs; `on` / `off` force it. |
 | `RDRECV_MODE` | `auto` | `mmap`: the NIC writes straight into the mapped destination (best for tmpfs). `direct`: receive into a ring of registered slots and write them with `O_DIRECT` writer threads (disk destinations; avoids buffered writeback). `auto` = mmap for tmpfs, direct otherwise. |
 | `RDRECV_WRITE_THREADS` | 8 | `direct` mode: parallel `O_DIRECT` writer threads. |
+| `RDRECV_RING` | `auto` | `direct` mode: receive window in chunks, which the sender adopts (never more than it asked). `auto`: write the first 256 MiB of the destination with `O_DIRECT` as the writers will; if the ring would then take more than 5 s to drain at the end, keep 4 × disk rate × RTT + 2 chunks (on a 237 MB/s disk at 233 ms: 9 chunks, a 544 MiB ring, ~2.4 s to drain, instead of 264 slots and 48 s). `full`: the sender's window. `N`: at most N chunks (2..256). |
 | `RDRECV_WRITE_AHEAD` | ring size, at most 256 MiB | `direct` mode: slots beyond the receive window that can be waiting for or under disk writes. |
 | `RDRECV_ODP` | `auto` | `auto`: pinned for tmpfs destinations, ODP otherwise. `on`: register the destination with On-Demand Paging. `off`: populate it with the prefault threads and pin it (classic registration); works on tmpfs, falls back to ODP where the kernel refuses to pin file pages. |
 | `RDRECV_PREFAULT` | `ahead` | `ahead`: worker threads allocate destination pages and prefetch NIC translations ahead of the receive window. `upfront`: do it for the whole file before the transfer (reported as setup). `off`: let ODP fault pages in during the transfer. |
@@ -226,7 +227,18 @@ write of the last second (counting one still running) and how many slots were
 written past the first unfinished one; the final report adds the average and
 slowest write. One write that stalls for about a second (seen on a disk shared
 with the system) holds the sender for that second while the other writers go
-on; the sender then catches up in one burst and the disk never idles.
+on; the sender then catches up in one burst and the disk never idles. With
+8 writers sharing a 237 MB/s disk, each 32 MiB write takes ~1.1 s anyway:
+compare the slowest write with the average, not with a fixed number.
+
+The receiver reports success to the sender when every block has arrived,
+while its ring may still hold data the disk has not written; it reports the
+drain once a second ("Writing the ring to disk: ... left") until it is done.
+To keep that tail short, `RDRECV_RING=auto` measures the disk during setup
+and, when the disk is the bottleneck, takes a smaller window (the receiver
+sends it in the QP handshake; both sides must be this version). The window
+still carries 4x the measured disk rate: in the simulator, 9 chunks on the
+233 ms loop with 1e-4 loss gave 6.7 Gb/s, 3.5x that disk.
 
 
 ## rdpipe

@@ -411,6 +411,11 @@ int main(int argc, char **argv) {
   c = base("ring 16 x 2048 blocks, 1e-2 x 16, header-less", 60, 146, 16, 3, 1e-2, 16, 10); c.no_txseq = 1;
   c.ring_chunk = 2048; c.credit = 16 * 2048;
   r = run(&c, 1); fail |= !r.ok;
+  /* window shrunk by the receiver for a slow disk (RDRECV_RING auto): 9
+   * chunks of window, 17 ring slots, on the 233 ms loop */
+  c = base("ring 17 x 2048, window 9 chunks, loop, 1e-4, header-less", 78, 233, 16, 0, 1e-4, 1, 16);
+  c.window_mib = 288; c.no_txseq = 1; c.ring_chunk = 2048; c.credit = 17 * 2048;
+  r = run(&c, 1); fail |= !r.ok;
   c = base("ring 4 x 64 blocks, 5e-2 x 64, outage", 90, 0.11, 16, 0, 5e-2, 64, 1); c.window_mib = 64;
   c.no_txseq = 1; c.ring_chunk = 64; c.credit = 4 * 64; c.out_from_s = 0.02; c.out_to_s = 0.05;
   r = run(&c, 1); fail |= !r.ok;

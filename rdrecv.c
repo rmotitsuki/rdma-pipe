@@ -132,6 +132,9 @@ struct qp_info {
   uint32_t qpn;
   uint32_t psn;
   union ibv_gid gid;
+  uint32_t window;  /* receiver: chunks it takes in flight (0 = as asked);
+                       smaller than asked when its disk is the bottleneck */
+  uint32_t pad;
 };
 
 struct rdma_params {
@@ -261,6 +264,64 @@ static double prefault_wait(struct prefault_ctx *pf, uint64_t seq) {
   if (__atomic_load_n(&pf->err, __ATOMIC_ACQUIRE)) prefault_fail(pf);
   clock_gettime(CLOCK_MONOTONIC, &b);
   return (b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) * 1e-9;
+}
+
+/* RDRECV_WRITE_THREADS: parallel O_DIRECT writers (default 8, 1..64). */
+static int dw_writer_threads(void) {
+  int n = 8;
+  const char *e = getenv("RDRECV_WRITE_THREADS");
+  if (e && *e) n = atoi(e);
+  if (n < 1) n = 1;
+  if (n > 64) n = 64;
+  return n;
+}
+
+/*
+ * Disk probe (direct mode): write the first chunks of the destination with
+ * O_DIRECT from `nthreads` threads, as the writers will, and return the rate
+ * in bytes/s (< 0 on failure). The area is overwritten by the transfer. Used
+ * to shrink the receive ring when the disk, not the network, is the
+ * bottleneck: a ring of 8 GiB in front of a 237 MB/s disk is 35 s of data
+ * still in memory when the sender reports success.
+ */
+struct disk_probe_ctx {
+  int fd;
+  const char *buf;
+  uint32_t chunk;
+  uint64_t n, next;  /* chunks to write, ticket (atomic) */
+  int err;           /* atomic */
+};
+
+static void *disk_probe_worker(void *arg) {
+  struct disk_probe_ctx *c = arg;
+  for (;;) {
+    uint64_t i = __atomic_fetch_add(&c->next, 1, __ATOMIC_RELAXED);
+    if (i >= c->n) break;
+    if (pwrite_full(c->fd, c->buf, c->chunk, (off_t)(i * (uint64_t)c->chunk)) != 0) {
+      __atomic_store_n(&c->err, errno ? errno : EIO, __ATOMIC_RELAXED);
+      break;
+    }
+  }
+  return NULL;
+}
+
+static double disk_probe(int fd, uint32_t chunk, uint64_t nchunks, int nthreads, double *secs) {
+  void *buf = mmap(NULL, chunk, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (buf == MAP_FAILED) return -1.0;
+  memset(buf, 0, chunk);
+  struct disk_probe_ctx c = { .fd = fd, .buf = buf, .chunk = chunk, .n = nchunks };
+  pthread_t th[64];
+  int started = 0;
+  double t0 = now_sec();
+  for (int i = 0; i < nthreads && i < 64; i++)
+    if (pthread_create(&th[started], NULL, disk_probe_worker, &c) == 0) started++;
+  if (!started) disk_probe_worker(&c);
+  for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
+  double dt = now_sec() - t0;
+  munmap(buf, chunk);
+  if (c.err || dt <= 0) return -1.0;
+  if (secs) *secs = dt;
+  return (double)nchunks * chunk / dt;
 }
 
 /*
@@ -1057,6 +1118,76 @@ int main(int argc, char *argv[]) {
     }
   }
   if (params.file_size > 0 && direct_mode) {
+    /*
+     * RDRECV_RING = auto (default) | full | N: the receive window in chunks,
+     * which the sender adopts (it never grows past what the sender asked).
+     * The window is sized for the network, but everything in it beyond what
+     * the disk has written is data held only in memory: with 8 GiB in front
+     * of a 237 MB/s disk the sender reported success 48 s before the data
+     * was on disk. auto writes the first chunks of the destination as the
+     * writers will (O_DIRECT, same threads), and when draining the ring would
+     * take more than RING_DRAIN_MAX_S it keeps only what holds the disk busy:
+     * 4 x disk rate x RTT (the limit's round trip, with room for resends),
+     * plus 2. The network then can still carry 4x what the disk measured.
+     */
+    {
+      const double RING_DRAIN_MAX_S = 5.0;
+      const char *rr = getenv("RDRECV_RING");
+      uint32_t asked = ring_size;
+      if (rr && *rr && strcmp(rr, "auto") != 0 && strcmp(rr, "full") != 0) {
+        char *end = NULL;
+        unsigned long v = strtoul(rr, &end, 10);
+        if (*end != '\0' || v < 2 || v > 256) {
+          fprintf(stderr, "rdrecv: RDRECV_RING must be auto, full or 2..256 chunks\n");
+          return EXIT_FAILURE;
+        }
+        if (v < ring_size) ring_size = (uint32_t)v;
+        if (verbose)
+          fprintf(stderr, "Receive window: %u chunks (RDRECV_RING; the sender asked %u)\n",
+                  ring_size, asked);
+      } else if (!rr || !*rr || strcmp(rr, "auto") == 0) {
+        int nw = dw_writer_threads();
+        uint64_t full_chunks = params.file_size / buf_size;
+        uint64_t pchunks = (256ULL << 20) / buf_size;
+        if (pchunks < 1) pchunks = 1;
+        if (pchunks < (uint64_t)nw && (uint64_t)nw * buf_size <= (1ULL << 30)) pchunks = (uint64_t)nw;
+        double rtt = tcp_rtt_ms(tcp_sock);
+        /* Only worth it when the file is well beyond the probe. */
+        if (rtt > 0 && full_chunks >= 4 * pchunks) {
+          TS("disk probe start");
+          double secs = 0.0;
+          double rate = disk_probe(direct_fd, buf_size, pchunks,
+                                   nw < (int)pchunks ? nw : (int)pchunks, &secs);
+          TS("disk probe done");
+          if (rate <= 0) {
+            if (verbose) fprintf(stderr, "Disk probe failed; keeping the window the sender asked\n");
+          } else {
+            uint32_t wa0 = ring_size;   /* write-ahead as computed below */
+            uint32_t cap0 = (uint32_t)((256ULL * 1024 * 1024) / buf_size);
+            if (cap0 < 2) cap0 = 2;
+            if (wa0 > cap0) wa0 = cap0;
+            /* what can be in memory, not yet on disk, when the sender ends */
+            uint64_t held = (uint64_t)ring_size + wa0;
+            if (held > full_chunks) held = full_chunks;
+            double drain_s = (double)held * buf_size / rate;
+            double need = 4.0 * rate * (rtt / 1000.0) / buf_size;
+            uint32_t want = need > 254.0 ? 256U : (uint32_t)need + 3U;   /* ceil + 2 */
+            if (verbose)
+              fprintf(stderr, "Disk probe: %.0f MiB in %.3f s = %.2f GB/s (%.1f Gb/s), %d threads; "
+                      "the ring would take %.1f s to drain at the end\n",
+                      (double)pchunks * buf_size / 1048576.0, secs, rate / 1e9, rate * 8 / 1e9,
+                      nw < (int)pchunks ? nw : (int)pchunks, drain_s);
+            if (drain_s > RING_DRAIN_MAX_S && want < ring_size) {
+              ring_size = want;
+              if (verbose)
+                fprintf(stderr, "Receive window: %u chunks instead of %u (disk is the bottleneck: "
+                        "4 x %.2f GB/s x RTT %.1f ms; RDRECV_RING=full keeps the sender's)\n",
+                        ring_size, asked, rate / 1e9, rtt);
+            }
+          }
+        }
+      }
+    }
     /* RDRECV_WRITE_AHEAD: slots beyond the receive window that may be waiting
      * for (or under) disk writes; default ring_size, at most 256 MiB. */
     uint32_t wa = ring_size;
@@ -1367,7 +1498,8 @@ int main(int argc, char *argv[]) {
   /* QP handshake */
   TS("QP ready");
   uint32_t local_psn = (uint32_t)(lrand48() & 0xFFFFFF);
-  struct qp_info local_info  = { .qpn=qp->qp_num, .psn=local_psn, .gid=local_gid };
+  struct qp_info local_info  = { .qpn=qp->qp_num, .psn=local_psn, .gid=local_gid,
+                                 .window = ring_size };
   struct qp_info remote_info;
   int hs_n = write_full(tcp_sock, &local_info, sizeof(local_info));
   if (hs_n != 0) {
@@ -1789,11 +1921,7 @@ int main(int argc, char *argv[]) {
       return EXIT_FAILURE;
     }
     /* RDRECV_WRITE_THREADS: parallel O_DIRECT writers (default 8). */
-    int nwriters = 8;
-    const char *wt_env = getenv("RDRECV_WRITE_THREADS");
-    if (wt_env && *wt_env) nwriters = atoi(wt_env);
-    if (nwriters < 1) nwriters = 1;
-    if (nwriters > 64) nwriters = 64;
+    int nwriters = dw_writer_threads();
     if ((uint32_t)nwriters > dw_nslots) nwriters = (int)dw_nslots;
     pthread_t writers[64];
     int nw_started = 0;
@@ -1964,6 +2092,28 @@ int main(int argc, char *argv[]) {
     TS("finalization start");
     TS("waiting for writers");
     double j0 = now_sec();
+    /* The ring still holds what the disk has not written: report it while it
+     * drains (the sender has already finished), once a second. */
+    if (verbose && !failed) {
+      uint64_t last_w = __atomic_load_n(&dw.written, __ATOMIC_ACQUIRE);
+      double last_t = j0;
+      for (;;) {
+        uint64_t w = __atomic_load_n(&dw.written, __ATOMIC_ACQUIRE);
+        if (w >= dw.chunks || __atomic_load_n(&dw.err, __ATOMIC_ACQUIRE)) break;
+        double t = now_sec();
+        if (t - last_t >= 1.0) {
+          double rate = (double)(w - last_w) * buf_size / (t - last_t);
+          double left = (double)(dw.chunks - w) * buf_size;
+          char eta[48] = "";
+          if (rate > 0) snprintf(eta, sizeof(eta), "; about %.0f s left", left / rate);
+          fprintf(stderr, "Writing the ring to disk: %.2f GiB left; %.1f Gb/s; slowest write %.0f ms%s\n",
+                  left / 1073741824.0, rate * 8 / 1e9, dw_window_max_ns(&dw) / 1e6, eta);
+          last_w = w;
+          last_t = t;
+        }
+        usleep(20000);
+      }
+    }
     for (int i = 0; i < nw_started; ++i) pthread_join(writers[i], NULL);
     double join_s = now_sec() - j0;
     TS("writers done");
