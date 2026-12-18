@@ -285,12 +285,40 @@ struct dw_ctx {
   double busy_seconds;
   uint64_t chunks_written;
   pthread_mutex_t lock;
+  /* Write latency, for the progress line and the final report. A slot whose
+   * write stalls holds the receive limit (it advances only over slots written
+   * in order) while the other writers go on with later slots. */
+  uint64_t writer_ids;        /* hands out start_ns[] indexes (atomic) */
+  uint64_t start_ns[64];      /* per writer: start of its current write, 0 idle (atomic) */
+  uint64_t win_max_ns;        /* slowest write since the last progress line (atomic) */
+  uint64_t max_ns;            /* slowest write of the run (atomic) */
+  uint64_t slow_writes;       /* writes slower than DW_SLOW_NS (atomic) */
+  uint64_t written;           /* chunks written, in any order (atomic) */
 };
+
+#define DW_SLOW_NS 500000000ull
+
+static void dw_atomic_max(uint64_t *p, uint64_t v) {
+  uint64_t cur = __atomic_load_n(p, __ATOMIC_RELAXED);
+  while (v > cur && !__atomic_compare_exchange_n(p, &cur, v, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
+/* Slowest write since the last call: finished ones, and the age of any still
+ * running (a write stuck for seconds shows up while it is stuck). */
+static uint64_t dw_window_max_ns(struct dw_ctx *d) {
+  uint64_t m = __atomic_exchange_n(&d->win_max_ns, 0, __ATOMIC_RELAXED), now = ucsr_now_ns();
+  for (int i = 0; i < 64; i++) {
+    uint64_t s = __atomic_load_n(&d->start_ns[i], __ATOMIC_RELAXED);
+    if (s && now > s && now - s > m) m = now - s;
+  }
+  return m;
+}
 
 static void *dw_worker(void *arg) {
   struct dw_ctx *d = arg;
   double busy = 0.0;
   uint64_t n = 0;
+  uint64_t id = __atomic_fetch_add(&d->writer_ids, 1, __ATOMIC_RELAXED) % 64;
   for (;;) {
     uint64_t i = __atomic_fetch_add(&d->next, 1, __ATOMIC_ACQ_REL);
     if (i >= d->chunks) break;
@@ -303,6 +331,8 @@ static void *dw_worker(void *arg) {
     size_t len = d->file_size - off < d->buf_size ? (size_t)(d->file_size - off) : d->buf_size;
     char *src = d->base + (size_t)slot * d->buf_size;
     double t0 = now_sec();
+    uint64_t w0 = ucsr_now_ns();
+    __atomic_store_n(&d->start_ns[id], w0, __ATOMIC_RELAXED);
     int rc;
     if (d->dfd >= 0 && len == d->buf_size) {
       rc = pwrite_full(d->dfd, src, len, (off_t)off);
@@ -321,9 +351,15 @@ static void *dw_worker(void *arg) {
       __atomic_store_n(&d->err, errno ? errno : EIO, __ATOMIC_RELEASE);
       break;
     }
+    uint64_t wns = ucsr_now_ns() - w0;
+    __atomic_store_n(&d->start_ns[id], 0, __ATOMIC_RELAXED);
+    dw_atomic_max(&d->win_max_ns, wns);
+    dw_atomic_max(&d->max_ns, wns);
+    if (wns > DW_SLOW_NS) __atomic_fetch_add(&d->slow_writes, 1, __ATOMIC_RELAXED);
     busy += now_sec() - t0;
     n++;
     __atomic_store_n(&d->slot_written[slot], i + 1, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&d->written, 1, __ATOMIC_RELEASE);
   }
 out:
   pthread_mutex_lock(&d->lock);
@@ -736,11 +772,18 @@ static int ucsr_receive(struct ucsr_rx_args *a) {
     if (a->verbose && now >= next_report) {
       double t = now_sec(), dt = t - last_report;
       uint64_t got = rx.received - last_received, miss = rx.skipped - last_skipped;
-      char disk[96] = "";
-      if (a->mode == UCSR_RX_DIRECT)   /* chunks on disk; the limit waits for them */
-        snprintf(disk, sizeof(disk), "; on disk %.2f GiB (%.1f Gb/s)",
+      char disk[192] = "";
+      if (a->mode == UCSR_RX_DIRECT) {
+        /* On disk counts slots written in order (the limit waits for them);
+         * "ahead" are written past a slot whose write has not finished. */
+        uint64_t written = __atomic_load_n(&a->dw->written, __ATOMIC_ACQUIRE);
+        snprintf(disk, sizeof(disk), "; on disk %.2f GiB (%.1f Gb/s); slowest write %.0f ms; "
+                 "%llu slots written ahead",
                  (double)prefix * a->buf_size / 1073741824.0,
-                 (prefix - last_prefix) * (double)a->buf_size * 8 / dt / 1e9);
+                 (prefix - last_prefix) * (double)a->buf_size * 8 / dt / 1e9,
+                 dw_window_max_ns(a->dw) / 1e6,
+                 (unsigned long long)(written > prefix ? written - prefix : 0));
+      }
       fprintf(stderr, "Progress: %.2f GiB received; %.1f Gb/s; missing %llu blocks (%.3f%%); "
               "holes span %llu; statuses %llu%s\n",
               (double)rx.base * a->block / 1073741824.0, got * (double)a->block * 8 / dt / 1e9,
@@ -1945,6 +1988,10 @@ int main(int argc, char *argv[]) {
                 nw_started, dw.busy_seconds,
                 (double)dw.chunks_written * buf_size / dw.busy_seconds / 1e9,
                 (double)dw.chunks_written * buf_size * 8.0 / dw.busy_seconds / 1e9, join_s);
+      if (dw.chunks_written)
+        fprintf(stderr, "Writer latency: average %.0f ms, slowest %.0f ms, %llu writes over %.0f ms\n",
+                dw.busy_seconds * 1e3 / dw.chunks_written, dw.max_ns / 1e6,
+                (unsigned long long)dw.slow_writes, DW_SLOW_NS / 1e6);
     }
     TS("ftruncate start");
     if (ftruncate(fd, (off_t)total_bytes) < 0) {

@@ -220,6 +220,14 @@ verification to the end-of-stream sentinel); the receiver additionally
 reports setup, writeback backpressure, prefault stall, finalization
 (munmap/ftruncate/fdatasync) and transfer+persistence time.
 
+In direct mode the receiver's progress line also shows what is on disk in
+order (its limit advances only over ring slots written in order), the slowest
+write of the last second (counting one still running) and how many slots were
+written past the first unfinished one; the final report adds the average and
+slowest write. One write that stalls for about a second (seen on a disk shared
+with the system) holds the sender for that second while the other writers go
+on; the sender then catches up in one burst and the disk never idles.
+
 
 ## rdpipe
 
